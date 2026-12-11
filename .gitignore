@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+.pytest_cache/
+.mypy_cache/
+
+# Datasets & caches (omit trailing slash so symlinks are also ignored)
+data/scannet_data
+data/scans
+data/ScanRefer
+data/ReferIt3D
+data/dataset_cache
+
+# Model weights & training outputs
+ckpts
+outputs
+wandb
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*~
