@@ -15,7 +15,9 @@ from safetensors.torch import load_file
 
 def get_git_commit():
     try:
-        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], text=True
+        ).strip()
     except Exception:
         return "unknown"
 
@@ -38,7 +40,9 @@ def build_model(overrides, ckpt_path, device):
         )
         missing, unexpected = model.load_state_dict(state, strict=False)
         if missing or unexpected:
-            print(f"[warn] ckpt load: missing={len(missing)}, unexpected={len(unexpected)}")
+            print(
+                f"[warn] ckpt load: missing={len(missing)}, unexpected={len(unexpected)}"
+            )
     return model.to(device).eval()
 
 
@@ -52,7 +56,18 @@ def to_cpu_outputs(out):
     return cpu_out
 
 
-def benchmark_views(model, num_views, height, width, use_bf16, warmup, iters, device, seed, capture_output=False):
+def benchmark_views(
+    model,
+    num_views,
+    height,
+    width,
+    use_bf16,
+    warmup,
+    iters,
+    device,
+    seed,
+    capture_output=False,
+):
     gen = torch.Generator(device=device).manual_seed(seed)
     imgs = torch.rand((1, num_views, 3, height, width), generator=gen, device=device)
     input_ids = torch.randint(1, 1000, (1, 64), generator=gen, device=device)
@@ -83,7 +98,7 @@ def benchmark_views(model, num_views, height, width, use_bf16, warmup, iters, de
     times_sorted = sorted(times_ms)
     p95_idx = min(len(times_sorted) - 1, int(0.95 * len(times_sorted)))
     mean_ms = statistics.mean(times_ms)
-    peak_vram_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+    peak_vram_mb = torch.cuda.max_memory_allocated(device) / (1024**2)
 
     metrics = {
         "views": num_views,
@@ -106,7 +121,15 @@ def run_suite(overrides, args, device, capture_views=None):
     captured_out = None
     for v in args.views:
         metrics, out = benchmark_views(
-            model, v, args.height, args.width, use_bf16, args.warmup, args.iters, device, args.seed,
+            model,
+            v,
+            args.height,
+            args.width,
+            use_bf16,
+            args.warmup,
+            args.iters,
+            device,
+            args.seed,
             capture_output=(v == capture_views),
         )
         results.append(metrics)
@@ -141,7 +164,11 @@ def check_equivalence(out_base, out_opt, atol):
         all_ok = all_ok and ok
         status = "PASS" if ok else "FAIL"
         print(f"{k:<30} {max_diff:12.6e} {mean_diff:12.6e} {status:>8}")
-        summary[k] = {"max_abs_diff": max_diff, "mean_abs_diff": mean_diff, "status": status}
+        summary[k] = {
+            "max_abs_diff": max_diff,
+            "mean_abs_diff": mean_diff,
+            "status": status,
+        }
 
     mask_iou = None
     if "referring_mask_pred" in out_base and "referring_mask_pred" in out_opt:
@@ -151,11 +178,18 @@ def check_equivalence(out_base, out_opt, atol):
         mask_iou = 1.0 if union == 0 else (m1 & m2).sum().item() / union
         print(f"Binary mask agreement IoU (logit > 0): {mask_iou:.6f}")
 
-    return all_ok, {"passed": all_ok, "atol": atol, "binary_mask_iou": mask_iou, "outputs": summary}
+    return all_ok, {
+        "passed": all_ok,
+        "atol": atol,
+        "binary_mask_iou": mask_iou,
+        "outputs": summary,
+    }
 
 
 def print_single_table(results):
-    print(f"{'Views':>6} {'Mean(ms)':>10} {'Med(ms)':>10} {'P95(ms)':>10} {'Min(ms)':>10} {'FPS':>8} {'PeakVRAM(MB)':>14}")
+    print(
+        f"{'Views':>6} {'Mean(ms)':>10} {'Med(ms)':>10} {'P95(ms)':>10} {'Min(ms)':>10} {'FPS':>8} {'PeakVRAM(MB)':>14}"
+    )
     print("-" * 74)
     for r in results:
         print(
@@ -165,7 +199,9 @@ def print_single_table(results):
 
 
 def print_compare_table(base_results, opt_results):
-    print(f"\n{'Views':>6} {'Base(ms)':>10} {'Opt(ms)':>10} {'Delta(ms)':>10} {'Speedup':>9} {'BaseVRAM':>10} {'OptVRAM':>10} {'DeltaMB':>9}")
+    print(
+        f"\n{'Views':>6} {'Base(ms)':>10} {'Opt(ms)':>10} {'Delta(ms)':>10} {'Speedup':>9} {'BaseVRAM':>10} {'OptVRAM':>10} {'DeltaMB':>9}"
+    )
     print("-" * 82)
     for b, o in zip(base_results, opt_results):
         delta_ms = o["mean_ms"] - b["mean_ms"]
@@ -178,13 +214,38 @@ def print_compare_table(base_results, opt_results):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark MVGGT inference and optionally verify against baseline.")
+    parser = argparse.ArgumentParser(
+        description="Benchmark MVGGT inference and optionally verify against baseline."
+    )
     parser.add_argument("--name", default="run", help="Experiment label saved in JSON.")
-    parser.add_argument("--ckpt", default="ckpts/best/model.safetensors", help="Checkpoint path, or 'none'.")
-    parser.add_argument("--opt", action="append", default=[], help="Hydra override(s), e.g. --opt model.eval_last_mask_only=true")
-    parser.add_argument("--verify", action="store_true", help="Also run baseline to verify equivalence and print speedup.")
-    parser.add_argument("--verify-views", type=int, default=None, help="View count used for equivalence check (default: 8 if in --views else first).")
-    parser.add_argument("--atol", type=float, default=1e-4, help="Absolute tolerance for equivalence check.")
+    parser.add_argument(
+        "--ckpt",
+        default="ckpts/best/model.safetensors",
+        help="Checkpoint path, or 'none'.",
+    )
+    parser.add_argument(
+        "--opt",
+        action="append",
+        default=[],
+        help="Hydra override(s), e.g. --opt model.eval_last_mask_only=true",
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Also run baseline to verify equivalence and print speedup.",
+    )
+    parser.add_argument(
+        "--verify-views",
+        type=int,
+        default=None,
+        help="View count used for equivalence check (default: 8 if in --views else first).",
+    )
+    parser.add_argument(
+        "--atol",
+        type=float,
+        default=1e-4,
+        help="Absolute tolerance for equivalence check.",
+    )
     parser.add_argument("--views", type=int, nargs="+", default=[4, 8, 16])
     parser.add_argument("--height", type=int, default=336)
     parser.add_argument("--width", type=int, default=518)
@@ -192,15 +253,21 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--save-json", default=None, help="Optional path to save JSON results.")
+    parser.add_argument(
+        "--save-json", default=None, help="Optional path to save JSON results."
+    )
     args = parser.parse_args()
 
     assert torch.cuda.is_available(), "CUDA GPU is required for benchmark_inference.py"
     if args.verify and not args.opt:
-        parser.error("--verify requires at least one --opt override to compare against baseline.")
+        parser.error(
+            "--verify requires at least one --opt override to compare against baseline."
+        )
 
     device = torch.device("cuda")
-    print(f"Benchmark: {args.name} | overrides={args.opt} | res={args.height}x{args.width} | dtype={args.dtype}")
+    print(
+        f"Benchmark: {args.name} | overrides={args.opt} | res={args.height}x{args.width} | dtype={args.dtype}"
+    )
     print(f"GPU: {torch.cuda.get_device_name(device)} | PyTorch: {torch.__version__}")
 
     all_ok = True
@@ -210,7 +277,9 @@ def main():
     if args.verify:
         verify_v = args.verify_views or (8 if 8 in args.views else args.views[0])
         if verify_v not in args.views:
-            parser.error(f"--verify-views ({verify_v}) must be in --views ({args.views}).")
+            parser.error(
+                f"--verify-views ({verify_v}) must be in --views ({args.views})."
+            )
         base_results, out_base = run_suite([], args, device, capture_views=verify_v)
         opt_results, out_opt = run_suite(args.opt, args, device, capture_views=verify_v)
         all_ok, equiv_summary = check_equivalence(out_base, out_opt, args.atol)

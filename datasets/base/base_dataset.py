@@ -1,29 +1,33 @@
-from datasets.base.easy_dataset import EasyDataset
-from mvggt.utils.geometry import depthmap_to_absolute_camera_coordinates
-import numpy as np
 import os
+
+import numpy as np
+import pandas as pd
 import PIL
-import mvggt.utils.cropping as cropping
+import torch
 import torchvision.transforms as tvf
 from omegaconf import OmegaConf
+
+import mvggt.utils.cropping as cropping
+from datasets.base.easy_dataset import EasyDataset
+from mvggt.utils.geometry import depthmap_to_absolute_camera_coordinates
+
 from .transforms import *
-import pandas as pd
 from .utils import *
-import torch
+
 
 class BaseDataset(EasyDataset):
     def __init__(
         self,
         seed=2024,
-        resolution=None,            # (width, height) or list of (width, height) or list of int
-        aug_crop=False,             # False or int, slightly scale the image a bit larger than the target resolution
-        aug_focal=False,            # False or float in [0, 1]
+        resolution=None,  # (width, height) or list of (width, height) or list of int
+        aug_crop=False,  # False or int, slightly scale the image a bit larger than the target resolution
+        aug_focal=False,  # False or float in [0, 1]
         z_far=0,
         frame_num=2,
         transform=tvf.ToTensor(),
         cache_file=None,
         save_cache=False,
-        mode='train',
+        mode="train",
         cache_name=None,
         max_refetch=3,
         random_sample_thres=0.1,
@@ -47,17 +51,17 @@ class BaseDataset(EasyDataset):
 
         self.z_far = z_far
 
-        self.dataset_label = 'BaseDataset'
+        self.dataset_label = "BaseDataset"
 
         self.save_cache = save_cache
         self.cache_loaded = False
         self.cache_name = cache_name
         if cache_file is not None:
-            print(f'[BaseDataset] Loading cache from {cache_file}..')
+            print(f"[BaseDataset] Loading cache from {cache_file}..")
             res = self.load_cache(cache_file)
             if res:
                 self.cache_loaded = True
-                print(f'[BaseDataset] Cache is loaded.')
+                print(f"[BaseDataset] Cache is loaded.")
 
         self.mode = mode
         self.max_refetch = max_refetch
@@ -77,32 +81,44 @@ class BaseDataset(EasyDataset):
         for attr_name in dir(self):
             if attr_name.startswith("__") or callable(getattr(self, attr_name)):
                 continue
-            
+
             attr_value = getattr(self, attr_name)
-            
+
             if isinstance(attr_value, list):
                 try:
                     converted_value = np.array(attr_value)
-                    
+
                     if _is_equivalent(attr_value, converted_value.tolist()):
                         setattr(self, attr_name, converted_value)
                     else:
-                        print(f"[{self.dataset_label}] <{attr_name}> conversion may not be equivalent, skipping.", flush=True)
+                        print(
+                            f"[{self.dataset_label}] <{attr_name}> conversion may not be equivalent, skipping.",
+                            flush=True,
+                        )
                 except ValueError as e:
-                    print(f"[{self.dataset_label}] Error converting <{attr_name}>: {e}", flush=True)
-            
+                    print(
+                        f"[{self.dataset_label}] Error converting <{attr_name}>: {e}",
+                        flush=True,
+                    )
+
             elif isinstance(attr_value, dict):
                 try:
                     converted_value = pd.Series(attr_value)
                     if _is_equivalent(attr_value, converted_value.to_dict()):
                         setattr(self, attr_name, converted_value)
                     else:
-                        print(f"[{self.dataset_label}] <{attr_name}> conversion may not be equivalent, skipping.", flush=True)
+                        print(
+                            f"[{self.dataset_label}] <{attr_name}> conversion may not be equivalent, skipping.",
+                            flush=True,
+                        )
                 except ValueError as e:
-                    print(f"[{self.dataset_label}] Error converting <{attr_name}>: {e}", flush=True)
+                    print(
+                        f"[{self.dataset_label}] Error converting <{attr_name}>: {e}",
+                        flush=True,
+                    )
 
     def _set_resolutions(self, resolutions):
-        assert resolutions is not None, 'undefined resolution'
+        assert resolutions is not None, "undefined resolution"
         if OmegaConf.is_config(resolutions):
             resolutions = OmegaConf.to_object(resolutions)
 
@@ -112,28 +128,52 @@ class BaseDataset(EasyDataset):
                 width = height = resolution
             else:
                 width, height = resolution
-            assert isinstance(width, int), f'Bad type for {width=} {type(width)=}, should be int'
-            assert isinstance(height, int), f'Bad type for {height=} {type(height)=}, should be int'
+            assert isinstance(width, int), (
+                f"Bad type for {width=} {type(width)=}, should be int"
+            )
+            assert isinstance(height, int), (
+                f"Bad type for {height=} {type(height)=}, should be int"
+            )
             # assert width >= height
             # self._resolutions.append((width, height))
             self._resolutions.append([width, height])
 
         self.num_resoluions = len(self._resolutions)
 
-    def _crop_resize_if_necessary(self, image, depthmap, intrinsics, resolution, rng=None, info=None, normal=None, far_mask=None, instance_map=None):
+    def _crop_resize_if_necessary(
+        self,
+        image,
+        depthmap,
+        intrinsics,
+        resolution,
+        rng=None,
+        info=None,
+        normal=None,
+        far_mask=None,
+        instance_map=None,
+    ):
         if not isinstance(image, PIL.Image.Image):
             image = PIL.Image.fromarray(image)
-        if self.mode == 'train':
+        if self.mode == "train":
             W, H = image.size
             cx, cy = intrinsics[:2, 2].round().astype(int)
-            min_margin_x = min(cx, W-cx)
-            min_margin_y = min(cy, H-cy)
-            assert min_margin_x > W/5, f'Bad principal point in view={info}'
-            assert min_margin_y > H/5, f'Bad principal point in view={info}'
+            min_margin_x = min(cx, W - cx)
+            min_margin_y = min(cy, H - cy)
+            assert min_margin_x > W / 5, f"Bad principal point in view={info}"
+            assert min_margin_y > H / 5, f"Bad principal point in view={info}"
             l, t = cx - min_margin_x, cy - min_margin_y
             r, b = cx + min_margin_x, cy + min_margin_y
             crop_bbox = (l, t, r, b)
-            image, depthmap, intrinsics, normal, far_mask, instance_map = cropping.crop_image_depthmap(image, depthmap, intrinsics, crop_bbox, normal=normal, instance_map=instance_map)
+            image, depthmap, intrinsics, normal, far_mask, instance_map = (
+                cropping.crop_image_depthmap(
+                    image,
+                    depthmap,
+                    intrinsics,
+                    crop_bbox,
+                    normal=normal,
+                    instance_map=instance_map,
+                )
+            )
 
         W, H = image.size  # new size
         # NOTE: Here we don't care about portrait image.
@@ -148,21 +188,57 @@ class BaseDataset(EasyDataset):
 
         target_resolution = np.array(resolution)
         if self.aug_focal:
-            crop_scale = self.aug_focal + (1.0 - self.aug_focal) * np.random.beta(0.5, 0.5)
-            image, depthmap, intrinsics, normal, far_mask, instance_map = cropping.center_crop_image_depthmap(image, depthmap, intrinsics, crop_scale, normal=normal, far_mask=far_mask, instance_map=instance_map)
+            crop_scale = self.aug_focal + (1.0 - self.aug_focal) * np.random.beta(
+                0.5, 0.5
+            )
+            image, depthmap, intrinsics, normal, far_mask, instance_map = (
+                cropping.center_crop_image_depthmap(
+                    image,
+                    depthmap,
+                    intrinsics,
+                    crop_scale,
+                    normal=normal,
+                    far_mask=far_mask,
+                    instance_map=instance_map,
+                )
+            )
 
         if self.aug_crop > 1:
             target_resolution += rng.integers(0, self.aug_crop)
-        
-        image, depthmap, intrinsics, normal, far_mask, instance_map = cropping.rescale_image_depthmap(image, depthmap, intrinsics, target_resolution, normal=normal, far_mask=far_mask, instance_map=instance_map)
 
-        intrinsics2 = cropping.camera_matrix_of_crop(intrinsics, image.size, resolution, offset_factor=0.5)
-        crop_bbox = cropping.bbox_from_intrinsics_in_out(intrinsics, intrinsics2, resolution)
-        image, depthmap, intrinsics2, normal, far_mask, instance_map = cropping.crop_image_depthmap(image, depthmap, intrinsics, crop_bbox, normal=normal, far_mask=far_mask, instance_map=instance_map)
+        image, depthmap, intrinsics, normal, far_mask, instance_map = (
+            cropping.rescale_image_depthmap(
+                image,
+                depthmap,
+                intrinsics,
+                target_resolution,
+                normal=normal,
+                far_mask=far_mask,
+                instance_map=instance_map,
+            )
+        )
+
+        intrinsics2 = cropping.camera_matrix_of_crop(
+            intrinsics, image.size, resolution, offset_factor=0.5
+        )
+        crop_bbox = cropping.bbox_from_intrinsics_in_out(
+            intrinsics, intrinsics2, resolution
+        )
+        image, depthmap, intrinsics2, normal, far_mask, instance_map = (
+            cropping.crop_image_depthmap(
+                image,
+                depthmap,
+                intrinsics,
+                crop_bbox,
+                normal=normal,
+                far_mask=far_mask,
+                instance_map=instance_map,
+            )
+        )
 
         other = [x for x in [normal, far_mask, instance_map] if x is not None]
         return image, depthmap, intrinsics2, *other
-    
+
     def __getitem__(self, idx):
         if isinstance(idx, tuple):
             if len(idx) == 3:
@@ -175,8 +251,10 @@ class BaseDataset(EasyDataset):
             ar_idx = 0
 
         # over-loaded code
-        resolution = self._resolutions[ar_idx]  # DO NOT CHANGE THIS (compatible with BatchedRandomSampler)
-        
+        resolution = self._resolutions[
+            ar_idx
+        ]  # DO NOT CHANGE THIS (compatible with BatchedRandomSampler)
+
         error = None
         for _ in range(10):
             try:
@@ -186,65 +264,73 @@ class BaseDataset(EasyDataset):
                     self._rng.shuffle(views)
 
                 for v, view in enumerate(views):
-                    assert 'pts3d' not in view, f"pts3d should not be there, they will be computed afterwards based on intrinsics+depthmap for view {view_name(view)}"
-                    view['idx'] = (idx, ar_idx, v)
+                    assert "pts3d" not in view, (
+                        f"pts3d should not be there, they will be computed afterwards based on intrinsics+depthmap for view {view_name(view)}"
+                    )
+                    view["idx"] = (idx, ar_idx, v)
 
-                    width, height = view['img'].size
-                    view['true_shape'] = np.int32((height, width))
+                    width, height = view["img"].size
+                    view["true_shape"] = np.int32((height, width))
 
-                    assert 'camera_intrinsics' in view
-                    if 'camera_pose' not in view:
-                        view['camera_pose'] = np.full((4, 4), np.nan, dtype=np.float32)
+                    assert "camera_intrinsics" in view
+                    if "camera_pose" not in view:
+                        view["camera_pose"] = np.full((4, 4), np.nan, dtype=np.float32)
                     else:
-                        assert np.isfinite(view['camera_pose']).all(), f'NaN in camera pose for view {view_name(view)}'
-                    assert 'pts3d' not in view
-                    assert 'valid_mask' not in view
-                    assert np.isfinite(view['depthmap']).all(), f'NaN in depthmap for view {view_name(view)}'
-                    
-                    view['z_far'] = self.z_far
+                        assert np.isfinite(view["camera_pose"]).all(), (
+                            f"NaN in camera pose for view {view_name(view)}"
+                        )
+                    assert "pts3d" not in view
+                    assert "valid_mask" not in view
+                    assert np.isfinite(view["depthmap"]).all(), (
+                        f"NaN in depthmap for view {view_name(view)}"
+                    )
+
+                    view["z_far"] = self.z_far
                     pts3d, valid_mask = depthmap_to_absolute_camera_coordinates(**view)
 
-                    view['pts3d'] = pts3d
-                    view['valid_mask'] = valid_mask & np.isfinite(pts3d).all(axis=-1)
+                    view["pts3d"] = pts3d
+                    view["valid_mask"] = valid_mask & np.isfinite(pts3d).all(axis=-1)
 
-                    view['depthmap'][~view['valid_mask']] = 0.0
+                    view["depthmap"][~view["valid_mask"]] = 0.0
 
-                    assert view['valid_mask'].sum() > 0
+                    assert view["valid_mask"].sum() > 0
 
-                    if 'normal' not in view:
-                        view['normal'] = None
+                    if "normal" not in view:
+                        view["normal"] = None
 
-                    if 'instance_map' not in view:
-                        view['instance_map'] = None
+                    if "instance_map" not in view:
+                        view["instance_map"] = None
 
                 for view in views:
-                    view['img'] = self.transform(view['img'])
-                    if 'instance_map' in view and view['instance_map'] is not None:
-                        instance_map_np = np.array(view['instance_map'], dtype=np.int64)
-                        view['instance_map'] = torch.from_numpy(instance_map_np)
+                    view["img"] = self.transform(view["img"])
+                    if "instance_map" in view and view["instance_map"] is not None:
+                        instance_map_np = np.array(view["instance_map"], dtype=np.int64)
+                        view["instance_map"] = torch.from_numpy(instance_map_np)
 
             except Exception as e:
                 views = None
-                if hasattr(self, 'this_views_info'):
+                if hasattr(self, "this_views_info"):
                     print(
-                        f"Failed to load data from {self.dataset_label}-{idx} ({self.this_views_info}) for error {e}.", flush=True
+                        f"Failed to load data from {self.dataset_label}-{idx} ({self.this_views_info}) for error {e}.",
+                        flush=True,
                     )
                 else:
                     print(
-                        f"Failed to load data from {self.dataset_label}-{idx} for error {e}.", flush=True
+                        f"Failed to load data from {self.dataset_label}-{idx} for error {e}.",
+                        flush=True,
                     )
                 idx = np.random.randint(0, len(self))
                 error = e
-            
+
             if views is not None:
                 error = None
                 break
 
         if views is None:
             raise error
-        
+
         return views
-    
+
     def load_cache(self, cache_file):
         try:
             data = np.load(cache_file, allow_pickle=True).item()
@@ -261,16 +347,15 @@ class BaseDataset(EasyDataset):
 
     def _save_cache(self, keys, desc=None):
         if desc is None:
-            save_path = f'data/dataset_cache/{self.dataset_label}_cache.npy'
+            save_path = f"data/dataset_cache/{self.dataset_label}_cache.npy"
         else:
-            save_path = f'data/dataset_cache/{self.dataset_label}_{desc}_cache.npy'
+            save_path = f"data/dataset_cache/{self.dataset_label}_{desc}_cache.npy"
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
         save_dict = {}
         for key in keys:
             save_dict[key] = getattr(self, key)
-        
+
         np.save(save_path, save_dict)
 
-        print(f'Saved cache to {save_path}.', flush=True)
-
+        print(f"Saved cache to {save_path}.", flush=True)

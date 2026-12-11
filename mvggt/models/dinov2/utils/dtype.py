@@ -9,7 +9,6 @@ from typing import Dict, Union
 import numpy as np
 import torch
 
-
 TypeSpec = Union[str, np.dtype, torch.dtype]
 
 
@@ -33,5 +32,7 @@ def as_torch_dtype(dtype: TypeSpec) -> torch.dtype:
         return dtype
     if isinstance(dtype, str):
         dtype = np.dtype(dtype)
-    assert isinstance(dtype, np.dtype), f"Expected an instance of nunpy dtype, got {type(dtype)}"
+    assert isinstance(dtype, np.dtype), (
+        f"Expected an instance of nunpy dtype, got {type(dtype)}"
+    )
     return _NUMPY_TO_TORCH_DTYPE[dtype]

@@ -10,7 +10,6 @@ import torch.nn as nn
 from utils.pylogger import RankedLogger
 from utils.registry import Registry
 
-
 OPTIMIZERS = Registry("optimizers")
 
 

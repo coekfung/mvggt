@@ -11,12 +11,10 @@ import logging
 import os
 import warnings
 
-from torch import Tensor
-from torch import nn
 import torch
-
-from torch.nn.functional import scaled_dot_product_attention
+from torch import Tensor, nn
 from torch.nn.attention import SDPBackend
+from torch.nn.functional import scaled_dot_product_attention
 
 XFORMERS_ENABLED = os.environ.get("XFORMERS_DISABLED") is None
 try:
@@ -55,8 +53,12 @@ class Attention(nn.Module):
 
     def forward(self, x: Tensor, attn_bias=None) -> Tensor:
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
-        
+        qkv = (
+            self.qkv(x)
+            .reshape(B, N, 3, self.num_heads, C // self.num_heads)
+            .permute(2, 0, 3, 1, 4)
+        )
+
         q, k, v = qkv[0] * self.scale, qkv[1], qkv[2]
         attn = q @ k.transpose(-2, -1)
 
@@ -80,7 +82,7 @@ class MemEffAttention(Attention):
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads)
 
         # q, k, v = unbind(qkv, 2)
-        q, k, v = [qkv[:,:,i] for i in range(3)]
+        q, k, v = [qkv[:, :, i] for i in range(3)]
 
         x = memory_efficient_attention(q, k, v, attn_bias=attn_bias)
         x = x.reshape([B, N, C])
@@ -90,20 +92,25 @@ class MemEffAttention(Attention):
         return x
 
 
-    
 class FlashAttention(Attention):
     def forward(self, x: Tensor, attn_bias=None) -> Tensor:
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).transpose(1, 3)
+        qkv = (
+            self.qkv(x)
+            .reshape(B, N, 3, self.num_heads, C // self.num_heads)
+            .transpose(1, 3)
+        )
 
         # q, k, v = unbind(qkv, 2)
-        q, k, v = [qkv[:,:,i] for i in range(3)]
+        q, k, v = [qkv[:, :, i] for i in range(3)]
 
         if q.dtype == torch.bfloat16:
             with nn.attention.sdpa_kernel(SDPBackend.FLASH_ATTENTION):
                 x = scaled_dot_product_attention(q, k, v)
         else:
-            with nn.attention.sdpa_kernel([SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION]):
+            with nn.attention.sdpa_kernel(
+                [SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION]
+            ):
                 x = scaled_dot_product_attention(q, k, v)
 
         x = x.transpose(1, 2).reshape([B, N, C])
@@ -116,6 +123,8 @@ class FlashAttention(Attention):
 """
 Following is written by GPT-4o
 """
+
+
 class CrossAttentionRope(nn.Module):
     def __init__(
         self,
@@ -148,7 +157,15 @@ class CrossAttentionRope(nn.Module):
 
         self.rope = rope
 
-    def forward(self, query: Tensor, key: Tensor, value: Tensor, attn_bias=None, qpos=None, kpos=None) -> Tensor:
+    def forward(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        attn_bias=None,
+        qpos=None,
+        kpos=None,
+    ) -> Tensor:
         """
         Args:
             query: Tensor of shape (B, N, C), input query
@@ -162,9 +179,21 @@ class CrossAttentionRope(nn.Module):
         _, M, _ = key.shape
 
         # Project query, key, and value
-        q = self.q_proj(query).reshape(B, N, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
-        k = self.k_proj(key).reshape(B, M, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
-        v = self.v_proj(value).reshape(B, M, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
+        q = (
+            self.q_proj(query)
+            .reshape(B, N, self.num_heads, C // self.num_heads)
+            .permute(0, 2, 1, 3)
+        )
+        k = (
+            self.k_proj(key)
+            .reshape(B, M, self.num_heads, C // self.num_heads)
+            .permute(0, 2, 1, 3)
+        )
+        v = (
+            self.v_proj(value)
+            .reshape(B, M, self.num_heads, C // self.num_heads)
+            .permute(0, 2, 1, 3)
+        )
         q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
 
         if self.rope is not None:
@@ -192,7 +221,15 @@ class CrossAttentionRope(nn.Module):
 
 
 class MemEffCrossAttentionRope(CrossAttentionRope):
-    def forward(self, query: Tensor, key: Tensor, value: Tensor, attn_bias=None, qpos=None, kpos=None) -> Tensor:
+    def forward(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        attn_bias=None,
+        qpos=None,
+        kpos=None,
+    ) -> Tensor:
         """
         Args:
             query: Tensor of shape (B, N, C), input query
@@ -235,30 +272,53 @@ class MemEffCrossAttentionRope(CrossAttentionRope):
         x = self.proj_drop(x)
         return x
 
+
 class FlashCrossAttentionRope(CrossAttentionRope):
-    def forward(self, query: Tensor, key: Tensor, value: Tensor, attn_bias=None, qpos=None, kpos=None) -> Tensor:
+    def forward(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        attn_bias=None,
+        qpos=None,
+        kpos=None,
+    ) -> Tensor:
         B, N, C = query.shape
         _, M, _ = key.shape
 
         # 1. Project query, key, value and reshape to (B, num_heads, Seq_Len, head_dim)
-        q = self.q_proj(query).reshape(B, N, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
-        k = self.k_proj(key).reshape(B, M, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
-        v = self.v_proj(value).reshape(B, M, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
+        q = (
+            self.q_proj(query)
+            .reshape(B, N, self.num_heads, C // self.num_heads)
+            .permute(0, 2, 1, 3)
+        )
+        k = (
+            self.k_proj(key)
+            .reshape(B, M, self.num_heads, C // self.num_heads)
+            .permute(0, 2, 1, 3)
+        )
+        v = (
+            self.v_proj(value)
+            .reshape(B, M, self.num_heads, C // self.num_heads)
+            .permute(0, 2, 1, 3)
+        )
 
         q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
         if self.rope is not None:
             q = self.rope(q, qpos)
             k = self.rope(k, kpos)
-        
+
         dropout_p = self.attn_drop.p if self.training else 0.0
-        
+
         if q.dtype == torch.bfloat16:
             with nn.attention.sdpa_kernel(SDPBackend.FLASH_ATTENTION):
                 x = scaled_dot_product_attention(
                     q, k, v, attn_mask=attn_bias, dropout_p=dropout_p
                 )
         else:
-            with nn.attention.sdpa_kernel([SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION]):
+            with nn.attention.sdpa_kernel(
+                [SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION]
+            ):
                 x = scaled_dot_product_attention(
                     q, k, v, attn_mask=attn_bias, dropout_p=dropout_p
                 )
@@ -268,6 +328,7 @@ class FlashCrossAttentionRope(CrossAttentionRope):
         x = self.proj(x)
         x = self.proj_drop(x)
         return x
+
 
 class AttentionRope(nn.Module):
     def __init__(
@@ -280,7 +341,7 @@ class AttentionRope(nn.Module):
         proj_drop: float = 0.0,
         qk_norm: bool = False,
         norm_layer: nn.Module = nn.LayerNorm,
-        rope=None
+        rope=None,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
@@ -299,14 +360,18 @@ class AttentionRope(nn.Module):
 
     def forward(self, x: Tensor, attn_bias=None, xpos=None) -> Tensor:
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+        qkv = (
+            self.qkv(x)
+            .reshape(B, N, 3, self.num_heads, C // self.num_heads)
+            .permute(2, 0, 3, 1, 4)
+        )
         q, k, v = qkv[0], qkv[1], qkv[2]
         q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
 
         if self.rope is not None:
             q = self.rope(q, xpos)
             k = self.rope(k, xpos)
-        
+
         q = q * self.scale
         attn = q @ k.transpose(-2, -1)
 
@@ -328,10 +393,10 @@ class MemEffAttentionRope(AttentionRope):
 
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads)
-        
+
         qkv = qkv.transpose(1, 3)
         # q, k, v = unbind(qkv, 2)
-        q, k, v = [qkv[:,:,i] for i in range(3)]
+        q, k, v = [qkv[:, :, i] for i in range(3)]
         q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
 
         if self.rope is not None:
@@ -353,14 +418,18 @@ class MemEffAttentionRope(AttentionRope):
         x = self.proj_drop(x)
         return x
 
-    
+
 class FlashAttentionRope(AttentionRope):
     def forward(self, x: Tensor, attn_bias=None, xpos=None) -> Tensor:
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).transpose(1, 3)
+        qkv = (
+            self.qkv(x)
+            .reshape(B, N, 3, self.num_heads, C // self.num_heads)
+            .transpose(1, 3)
+        )
 
         # q, k, v = unbind(qkv, 2)
-        q, k, v = [qkv[:,:,i] for i in range(3)]
+        q, k, v = [qkv[:, :, i] for i in range(3)]
         q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
 
         if self.rope is not None:
@@ -371,7 +440,9 @@ class FlashAttentionRope(AttentionRope):
             with nn.attention.sdpa_kernel(SDPBackend.FLASH_ATTENTION):
                 x = scaled_dot_product_attention(q, k, v)
         else:
-            with nn.attention.sdpa_kernel([SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION]):
+            with nn.attention.sdpa_kernel(
+                [SDPBackend.MATH, SDPBackend.EFFICIENT_ATTENTION]
+            ):
                 x = scaled_dot_product_attention(q, k, v)
 
         x = x.transpose(1, 2).reshape([B, N, C])
@@ -380,15 +451,18 @@ class FlashAttentionRope(AttentionRope):
         x = self.proj_drop(x)
         return x
 
+
 def get_attn_score(blk_class, x, frame_num, token_length, xpos=None):
     x = blk_class.norm1(x)
-    
+
     B, N, C = x.shape
-    qkv = blk_class.attn.qkv(x).reshape(B, N, 3, blk_class.attn.num_heads, C // blk_class.attn.num_heads)
-    
+    qkv = blk_class.attn.qkv(x).reshape(
+        B, N, 3, blk_class.attn.num_heads, C // blk_class.attn.num_heads
+    )
+
     qkv = qkv.transpose(1, 3)
     # q, k, v = unbind(qkv, 2)
-    q, k, v = [qkv[:,:,i] for i in range(3)]
+    q, k, v = [qkv[:, :, i] for i in range(3)]
     q, k = blk_class.attn.q_norm(q).to(v.dtype), blk_class.attn.k_norm(k).to(v.dtype)
 
     if blk_class.attn.rope is not None:
@@ -398,6 +472,16 @@ def get_attn_score(blk_class, x, frame_num, token_length, xpos=None):
     q = q.transpose(1, 2)
     k = k.transpose(1, 2)
 
-    score = (q.permute(0, 2, 1, 3) * blk_class.attn.scale @ k.permute(0, 2, 1, 3).transpose(-2, -1)).sum(dim=1).reshape(B, frame_num, token_length, frame_num, token_length).mean(dim=[2, 4]).sum(-1)
+    score = (
+        (
+            q.permute(0, 2, 1, 3)
+            * blk_class.attn.scale
+            @ k.permute(0, 2, 1, 3).transpose(-2, -1)
+        )
+        .sum(dim=1)
+        .reshape(B, frame_num, token_length, frame_num, token_length)
+        .mean(dim=[2, 4])
+        .sum(-1)
+    )
 
     return score

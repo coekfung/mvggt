@@ -4,15 +4,24 @@
 # --------------------------------------------------------
 # Random sampling under a constraint
 # --------------------------------------------------------
+from typing import Any, Callable, Generic, Iterable, List, Optional, TypeVar, Union
+
 import numpy as np
 import torch
+
 # from torch.utils.data import BatchSampler
 import torch.distributed as dist
-from typing import Any, Callable, Generic, Iterable, List, Optional, TypeVar, Union
-from torch.utils.data import DataLoader, Dataset, DistributedSampler, IterableDataset, Sampler
+from torch.utils.data import (
+    DataLoader,
+    Dataset,
+    DistributedSampler,
+    IterableDataset,
+    Sampler,
+)
+
 
 class BatchedRandomSampler:
-    """ Random sampling under a constraint: each sample in the batch has the same feature, 
+    """Random sampling under a constraint: each sample in the batch has the same feature,
     which is chosen randomly from a known pool of 'features' for each batch.
 
     For instance, the 'feature' could be the image aspect-ratio.
@@ -21,13 +30,24 @@ class BatchedRandomSampler:
     This sampler ensures that each series of `batch_size` indices has the same `feat_idx`.
     """
 
-    def __init__(self, dataset, batch_size, pool_size, world_size=1, rank=0, drop_last=True, frame_num_list=None):
+    def __init__(
+        self,
+        dataset,
+        batch_size,
+        pool_size,
+        world_size=1,
+        rank=0,
+        drop_last=True,
+        frame_num_list=None,
+    ):
         self.batch_size = batch_size
         self.pool_size = pool_size
 
         self.len_dataset = N = len(dataset)
-        self.total_size = round_by(N, batch_size*world_size) if drop_last else N
-        assert world_size == 1 or drop_last, 'must drop the last batch in distributed mode'
+        self.total_size = round_by(N, batch_size * world_size) if drop_last else N
+        assert world_size == 1 or drop_last, (
+            "must drop the last batch in distributed mode"
+        )
 
         # distributed sampler
         self.world_size = world_size
@@ -46,7 +66,9 @@ class BatchedRandomSampler:
     def __iter__(self):
         # prepare RNG
         if self.epoch is None:
-            assert self.world_size == 1 and self.rank == 0, 'use set_epoch() if distributed mode is used'
+            assert self.world_size == 1 and self.rank == 0, (
+                "use set_epoch() if distributed mode is used"
+            )
             seed = int(torch.empty((), dtype=torch.int64).random_().item())
         else:
             # seed = self.epoch + 777
@@ -58,15 +80,17 @@ class BatchedRandomSampler:
         rng.shuffle(sample_idxs)
 
         # random feat_idxs (same across each batch)
-        n_batches = (self.total_size+self.batch_size-1) // self.batch_size
+        n_batches = (self.total_size + self.batch_size - 1) // self.batch_size
         feat_idxs = rng.integers(self.pool_size, size=n_batches)
         feat_idxs = np.broadcast_to(feat_idxs[:, None], (n_batches, self.batch_size))
-        feat_idxs = feat_idxs.ravel()[:self.total_size]
+        feat_idxs = feat_idxs.ravel()[: self.total_size]
 
         if self.frame_num_list is not None:
             frame_nums = rng.choice(self.frame_num_list, size=n_batches)
-            frame_nums = np.broadcast_to(frame_nums[:, None], (n_batches, self.batch_size))
-            frame_nums = frame_nums.ravel()[:self.total_size]
+            frame_nums = np.broadcast_to(
+                frame_nums[:, None], (n_batches, self.batch_size)
+            )
+            frame_nums = frame_nums.ravel()[: self.total_size]
 
             # put them together
             idxs = np.c_[sample_idxs, feat_idxs, frame_nums]  # shape = (total_size, 3)
@@ -76,33 +100,40 @@ class BatchedRandomSampler:
 
         # Distributed sampler: we select a subset of batches
         # make sure the slice for each node is aligned with batch_size
-        size_per_proc = self.batch_size * ((self.total_size + self.world_size *
-                                           self.batch_size-1) // (self.world_size * self.batch_size))
-        idxs = idxs[self.rank*size_per_proc: (self.rank+1)*size_per_proc]
+        size_per_proc = self.batch_size * (
+            (self.total_size + self.world_size * self.batch_size - 1)
+            // (self.world_size * self.batch_size)
+        )
+        idxs = idxs[self.rank * size_per_proc : (self.rank + 1) * size_per_proc]
 
         yield from (tuple(idx) for idx in idxs)
 
+
 def round_by(total, multiple, up=False):
     if up:
-        total = total + multiple-1
-    return (total//multiple) * multiple
+        total = total + multiple - 1
+    return (total // multiple) * multiple
 
 
 ## from vggt
+
 
 class DynamicBatchSampler(Sampler):
     """
     A custom batch sampler that dynamically adjusts batch size, aspect ratio, and image number
     for each sample. Batches within a sample share the same aspect ratio and image number.
     """
-    def __init__(self,
-                 sampler,
-                 resolution_num,
-                 image_num_range,
-                 epoch=0,
-                 seed=42,
-                 rank=0,
-                 max_img_per_gpu=48):
+
+    def __init__(
+        self,
+        sampler,
+        resolution_num,
+        image_num_range,
+        epoch=0,
+        seed=42,
+        rank=0,
+        max_img_per_gpu=48,
+    ):
         """
         Initializes the dynamic batch sampler.
 
@@ -117,15 +148,23 @@ class DynamicBatchSampler(Sampler):
         self.sampler = sampler
         self.resolution_num = resolution_num
         self.image_num_range = image_num_range
-        
+
         # Uniformly sample from the range of possible image numbers
         # For any image number, the weight is 1.0 (uniform sampling). You can set any different weights here.
-        self.image_num_weights = {num_images: 1.0 for num_images in range(image_num_range[0], image_num_range[1]+1)}
+        self.image_num_weights = {
+            num_images: 1.0
+            for num_images in range(image_num_range[0], image_num_range[1] + 1)
+        }
 
         # Possible image numbers, e.g., [2, 3, 4, ..., 24]
-        self.possible_nums = np.array([n for n in self.image_num_weights.keys()
-                                       if self.image_num_range[0] <= n <= self.image_num_range[1]])
-        
+        self.possible_nums = np.array(
+            [
+                n
+                for n in self.image_num_weights.keys()
+                if self.image_num_range[0] <= n <= self.image_num_range[1]
+            ]
+        )
+
         # Normalize weights for sampling
         weights = [self.image_num_weights[n] for n in self.possible_nums]
         self.normalized_weights = np.array(weights) / sum(weights)
@@ -137,7 +176,6 @@ class DynamicBatchSampler(Sampler):
 
         # Set the epoch for the sampler
         self.set_epoch(epoch + seed)
-
 
     def set_epoch(self, epoch, base_seed=777):
         """
@@ -163,13 +201,16 @@ class DynamicBatchSampler(Sampler):
         while True:
             try:
                 # Sample random image number and aspect ratio
-                random_image_num = int(self.rng.choice(self.possible_nums, p=self.normalized_weights))             # image number (batch size) should be the same (avoid one rank stop early)
-                resolution_idx = self.rng_rank.choice(self.resolution_num)                            # resolution can different between different rank
+                random_image_num = int(
+                    self.rng.choice(self.possible_nums, p=self.normalized_weights)
+                )  # image number (batch size) should be the same (avoid one rank stop early)
+                resolution_idx = self.rng_rank.choice(
+                    self.resolution_num
+                )  # resolution can different between different rank
 
                 # Update sampler parameters
                 self.sampler.update_parameters(
-                    resolution_idx=resolution_idx,
-                    image_num=random_image_num
+                    resolution_idx=resolution_idx, image_num=random_image_num
                 )
 
                 # Calculate batch size based on max images per GPU and current image number
@@ -181,7 +222,9 @@ class DynamicBatchSampler(Sampler):
                 current_batch = []
                 for _ in range(batch_size):
                     try:
-                        item = next(sampler_iterator)  # item is (idx, aspect_ratio, image_num)
+                        item = next(
+                            sampler_iterator
+                        )  # item is (idx, aspect_ratio, image_num)
                         current_batch.append(item)
                     except StopIteration:
                         break  # No more samples
@@ -197,7 +240,9 @@ class DynamicBatchSampler(Sampler):
     def __len__(self):
         # Return a large dummy length
         # return 1000000
-        return len(self.sampler) // self.image_num_range[0]            # dummy value because of dynamic batchsize
+        return (
+            len(self.sampler) // self.image_num_range[0]
+        )  # dummy value because of dynamic batchsize
 
 
 class DynamicDistributedSampler(DistributedSampler):
@@ -205,6 +250,7 @@ class DynamicDistributedSampler(DistributedSampler):
     Extends PyTorch's DistributedSampler to include dynamic aspect_ratio and image_num
     parameters, which can be passed into the dataset's __getitem__ method.
     """
+
     def __init__(
         self,
         dataset,
@@ -224,7 +270,7 @@ class DynamicDistributedSampler(DistributedSampler):
             rank=rank,
             shuffle=shuffle,
             seed=seed,
-            drop_last=drop_last
+            drop_last=drop_last,
         )
 
         self.resolution_idx = None

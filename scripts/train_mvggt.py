@@ -1,12 +1,16 @@
 import os
+
 import torch
+
 local_rank = int(os.environ.get("LOCAL_RANK", 0))
 torch.cuda.set_device(local_rank)
 print(f"[Rank {local_rank}] Using device: {torch.cuda.current_device()}")
 import sys
-sys.path.append('.')
+
+sys.path.append(".")
 
 import hydra
+
 import trainers
 
 
@@ -15,5 +19,6 @@ def main(hydra_cfg):
     trainer = eval(hydra_cfg.trainer)(hydra_cfg)
     trainer.train()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

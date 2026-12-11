@@ -7,19 +7,19 @@
 """Utilities that can be used for calling functions on a particular rank."""
 
 import logging
+import os
 import warnings
 from functools import wraps
 from platform import python_version
 from typing import Any, Callable, Optional, TypeVar, Union
-import os
 
 from typing_extensions import ParamSpec, overload
-
 
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 P = ParamSpec("P")
+
 
 def _get_rank() -> Optional[int]:
     # SLURM_PROCID can be set even if SLURM is not managing the multiprocessing,
@@ -34,13 +34,11 @@ def _get_rank() -> Optional[int]:
 
 
 @overload
-def rank_zero_only(fn: Callable[P, T]) -> Callable[P, Optional[T]]:
-    ...
+def rank_zero_only(fn: Callable[P, T]) -> Callable[P, Optional[T]]: ...
 
 
 @overload
-def rank_zero_only(fn: Callable[P, T], default: T) -> Callable[P, T]:
-    ...
+def rank_zero_only(fn: Callable[P, T], default: T) -> Callable[P, T]: ...
 
 
 def rank_zero_only(
@@ -63,7 +61,9 @@ def rank_zero_only(
 
     return wrapped_fn
 
+
 rank_zero_only.rank = _get_rank() or 0
+
 
 def _debug(*args: Any, stacklevel: int = 2, **kwargs: Any) -> None:
     if python_version() >= "3.8.0":

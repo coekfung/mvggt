@@ -1,29 +1,30 @@
-import os
-import cv2
-import torch
-import numpy as np
-import gradio as gr
-import sys
-import shutil
-from datetime import datetime
-import glob
 import gc
+import glob
+import os
+import shutil
+import sys
 import time
-# import spaces         # only for web demo
+from datetime import datetime
 
-from mvggt.utils.geometry import se3_inverse, homogenize_points, depth_edge
-from mvggt.models.mvggt_training import MVGGT
-from mvggt.utils.basic import load_images_as_tensor
-
-import trimesh
+import cv2
+import gradio as gr
 import matplotlib
+import numpy as np
+import torch
+import trimesh
 from scipy.spatial.transform import Rotation
 from transformers import RobertaTokenizer
 
+from mvggt.models.mvggt_training import MVGGT
+from mvggt.utils.basic import load_images_as_tensor
+
+# import spaces         # only for web demo
+from mvggt.utils.geometry import depth_edge, homogenize_points, se3_inverse
 
 """
 Gradio utils
 """
+
 
 def predictions_to_glb(
     predictions,
@@ -68,7 +69,9 @@ def predictions_to_glb(
             pass
 
     pred_world_points = predictions["points"]
-    pred_world_points_conf = predictions.get("conf", np.ones_like(pred_world_points[..., 0]))
+    pred_world_points_conf = predictions.get(
+        "conf", np.ones_like(pred_world_points[..., 0])
+    )
 
     # Get images from predictions
     images = predictions["images"]
@@ -85,7 +88,7 @@ def predictions_to_glb(
         images = images[selected_frame_idx][None]
         camera_poses = camera_poses[selected_frame_idx][None]
         if ref_mask is not None:
-             ref_mask = ref_mask[selected_frame_idx][None]
+            ref_mask = ref_mask[selected_frame_idx][None]
 
     vertices_3d = pred_world_points.reshape(-1, 3)
     # Handle different image formats - check if images need transposing
@@ -100,7 +103,7 @@ def predictions_to_glb(
         flat_mask = ref_mask.reshape(-1)
         # Assuming values > 0 are the mask
         highlight_indices = flat_mask > 0
-        
+
         # Apply red color to highlighted points
         colors_rgb[highlight_indices] = [255, 0, 0]
 
@@ -158,18 +161,27 @@ def predictions_to_glb(
             current_color = tuple(int(255 * x) for x in rgba_color[:3])
 
             # integrate_camera_into_scene(scene_3d, camera_to_world, current_color, scene_scale)
-            integrate_camera_into_scene(scene_3d, camera_to_world, current_color, 1.)          # fixed camera size
+            integrate_camera_into_scene(
+                scene_3d, camera_to_world, current_color, 1.0
+            )  # fixed camera size
 
     # Rotate scene for better visualize
     align_rotation = np.eye(4)
-    align_rotation[:3, :3] = Rotation.from_euler("y", 100, degrees=True).as_matrix()            # plane rotate
-    align_rotation[:3, :3] = align_rotation[:3, :3] @ Rotation.from_euler("x", 155, degrees=True).as_matrix()           # roll
+    align_rotation[:3, :3] = Rotation.from_euler(
+        "y", 100, degrees=True
+    ).as_matrix()  # plane rotate
+    align_rotation[:3, :3] = (
+        align_rotation[:3, :3] @ Rotation.from_euler("x", 155, degrees=True).as_matrix()
+    )  # roll
     scene_3d.apply_transform(align_rotation)
 
     print("GLB Scene built")
     return scene_3d
 
-def integrate_camera_into_scene(scene: trimesh.Scene, transform: np.ndarray, face_colors: tuple, scene_scale: float):
+
+def integrate_camera_into_scene(
+    scene: trimesh.Scene, transform: np.ndarray, face_colors: tuple, scene_scale: float
+):
     """
     Integrates a fake camera mesh into the 3D scene.
 
@@ -231,7 +243,9 @@ def get_opengl_conversion_matrix() -> np.ndarray:
     return matrix
 
 
-def transform_points(transformation: np.ndarray, points: np.ndarray, dim: int = None) -> np.ndarray:
+def transform_points(
+    transformation: np.ndarray, points: np.ndarray, dim: int = None
+) -> np.ndarray:
     """
     Applies a 4x4 transformation to a set of points.
 
@@ -248,7 +262,9 @@ def transform_points(transformation: np.ndarray, points: np.ndarray, dim: int = 
     dim = dim or points.shape[-1]
 
     # Apply transformation
-    transformation = transformation.swapaxes(-1, -2)  # Transpose the transformation matrix
+    transformation = transformation.swapaxes(
+        -1, -2
+    )  # Transpose the transformation matrix
     points = points @ transformation[..., :-1, :] + transformation[..., -1:, :]
 
     # Reshape the result
@@ -317,7 +333,9 @@ def run_model(target_dir, model, text_prompt=None) -> dict:
 
     # interval = 10 if target_dir.endswith('.mp4') else 1
     interval = 1
-    imgs = load_images_as_tensor(os.path.join(target_dir, "images"), interval=interval).to(device) # (N, 3, H, W)
+    imgs = load_images_as_tensor(
+        os.path.join(target_dir, "images"), interval=interval
+    ).to(device)  # (N, 3, H, W)
 
     # 3. Infer
     print("Running model inference...")
@@ -327,26 +345,28 @@ def run_model(target_dir, model, text_prompt=None) -> dict:
     if text_prompt is not None and len(text_prompt) > 0:
         print(f"Tokenizing text prompt: {text_prompt}")
         text_inputs = tokenizer(text_prompt, return_tensors="pt")
-        input_ids = text_inputs['input_ids'].to(device)
-        attention_mask = text_inputs['attention_mask'].to(device)
+        input_ids = text_inputs["input_ids"].to(device)
+        attention_mask = text_inputs["attention_mask"].to(device)
 
     dtype = torch.bfloat16
     with torch.no_grad():
-        with torch.amp.autocast('cuda', dtype=dtype):
-            predictions = model(imgs[None], input_ids=input_ids, attention_mask=attention_mask) # Add batch dimension
-    predictions['images'] = imgs[None].permute(0, 1, 3, 4, 2)
-    predictions['conf'] = torch.sigmoid(predictions['conf'])
-    edge = depth_edge(predictions['local_points'][..., 2], rtol=0.03)
-    predictions['conf'][edge] = 0.0
-    del predictions['local_points']
+        with torch.amp.autocast("cuda", dtype=dtype):
+            predictions = model(
+                imgs[None], input_ids=input_ids, attention_mask=attention_mask
+            )  # Add batch dimension
+    predictions["images"] = imgs[None].permute(0, 1, 3, 4, 2)
+    predictions["conf"] = torch.sigmoid(predictions["conf"])
+    edge = depth_edge(predictions["local_points"][..., 2], rtol=0.03)
+    predictions["conf"][edge] = 0.0
+    del predictions["local_points"]
 
     # Remove intermediate list results that cause saving issues
-    if 'layer_referring_mask_preds' in predictions:
-        del predictions['layer_referring_mask_preds']
+    if "layer_referring_mask_preds" in predictions:
+        del predictions["layer_referring_mask_preds"]
         print("del predictions['layer_referring_mask_preds']")
 
     # Handle referring mask prediction if present
-    if 'referring_mask_pred' in predictions:
+    if "referring_mask_pred" in predictions:
         print("Referring mask prediction found.")
         # Ensure it's on CPU and numpy for saving
         # It's typically (B, N, H, W) or similar, handled in the generic loop below
@@ -360,7 +380,9 @@ def run_model(target_dir, model, text_prompt=None) -> dict:
     # Use list(predictions.keys()) to avoid runtime error if dict changes size, though we're just modifying values
     for key in list(predictions.keys()):
         if isinstance(predictions[key], torch.Tensor):
-            predictions[key] = predictions[key].cpu().numpy().squeeze(0)  # remove batch dimension
+            predictions[key] = (
+                predictions[key].cpu().numpy().squeeze(0)
+            )  # remove batch dimension
 
     # Clean up
     torch.cuda.empty_cache()
@@ -405,7 +427,7 @@ def handle_uploads(input_video, input_images, interval=-1):
             dst_path = os.path.join(target_dir_images, os.path.basename(file_path))
             shutil.copy(file_path, dst_path)
             image_paths.append(dst_path)
-        
+
     # --- Handle video ---
     if input_video is not None:
         if isinstance(input_video, dict) and "name" in input_video:
@@ -428,7 +450,9 @@ def handle_uploads(input_video, input_images, interval=-1):
                 break
             count += 1
             if count % frame_interval == 0:
-                image_path = os.path.join(target_dir_images, f"{video_frame_num:06}.png")
+                image_path = os.path.join(
+                    target_dir_images, f"{video_frame_num:06}.png"
+                )
                 cv2.imwrite(image_path, frame)
                 image_paths.append(image_path)
                 video_frame_num += 1
@@ -437,7 +461,9 @@ def handle_uploads(input_video, input_images, interval=-1):
     image_paths = sorted(image_paths)
 
     end_time = time.time()
-    print(f"Files copied to {target_dir_images}; took {end_time - start_time:.3f} seconds")
+    print(
+        f"Files copied to {target_dir_images}; took {end_time - start_time:.3f} seconds"
+    )
     return target_dir, image_paths
 
 
@@ -452,8 +478,15 @@ def update_gallery_on_upload(input_video, input_images, interval=-1):
     """
     if not input_video and not input_images:
         return None, None, None, None
-    target_dir, image_paths = handle_uploads(input_video, input_images, interval=interval)
-    return None, target_dir, image_paths, "Upload complete. Click 'Reconstruct' to begin 3D processing."
+    target_dir, image_paths = handle_uploads(
+        input_video, input_images, interval=interval
+    )
+    return (
+        None,
+        target_dir,
+        image_paths,
+        "Upload complete. Click 'Reconstruct' to begin 3D processing.",
+    )
 
 
 # -------------------------------------------------------------------------
@@ -474,16 +507,25 @@ def gradio_demo(
     """
     if not os.path.isdir(target_dir) or target_dir == "None":
         return None, "No valid target directory found. Please upload first.", None, None
-    
+
     if not text_prompt or len(text_prompt.strip()) == 0:
-        return None, "Text prompt is required. Please enter a text description.", None, None
+        return (
+            None,
+            "Text prompt is required. Please enter a text description.",
+            None,
+            None,
+        )
 
     gc.collect()
     torch.cuda.empty_cache()
 
     # Prepare frame_filter dropdown
     target_dir_images = os.path.join(target_dir, "images")
-    all_files = sorted(os.listdir(target_dir_images)) if os.path.isdir(target_dir_images) else []
+    all_files = (
+        sorted(os.listdir(target_dir_images))
+        if os.path.isdir(target_dir_images)
+        else []
+    )
     all_files = [f"{i}: {filename}" for i, filename in enumerate(all_files)]
     frame_filter_choices = ["All"] + all_files
 
@@ -520,9 +562,15 @@ def gradio_demo(
     gc.collect()
     torch.cuda.empty_cache()
 
-    log_msg = f"Reconstruction Success ({len(all_files)} frames). Waiting for visualization."
+    log_msg = (
+        f"Reconstruction Success ({len(all_files)} frames). Waiting for visualization."
+    )
 
-    return glbfile, log_msg, gr.Dropdown(choices=frame_filter_choices, value=frame_filter, interactive=True)
+    return (
+        glbfile,
+        log_msg,
+        gr.Dropdown(choices=frame_filter_choices, value=frame_filter, interactive=True),
+    )
 
 
 # -------------------------------------------------------------------------
@@ -552,14 +600,23 @@ def update_visualization(
 
     # If it's an example click, skip as requested
     if is_example == "True":
-        return None, "No reconstruction available. Please click the Reconstruct button first."
+        return (
+            None,
+            "No reconstruction available. Please click the Reconstruct button first.",
+        )
 
     if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
-        return None, "No reconstruction available. Please click the Reconstruct button first."
+        return (
+            None,
+            "No reconstruction available. Please click the Reconstruct button first.",
+        )
 
     predictions_path = os.path.join(target_dir, "predictions.npz")
     if not os.path.exists(predictions_path):
-        return None, f"No reconstruction available at {predictions_path}. Please run 'Reconstruct' first."
+        return (
+            None,
+            f"No reconstruction available at {predictions_path}. Please run 'Reconstruct' first.",
+        )
 
     key_list = [
         "images",
@@ -572,7 +629,7 @@ def update_visualization(
     # Check if referring_mask_pred exists in loaded files
     if "referring_mask_pred" in loaded:
         key_list.append("referring_mask_pred")
-    
+
     predictions = {key: np.array(loaded[key]) for key in key_list}
 
     glbfile = os.path.join(
@@ -592,30 +649,30 @@ def update_visualization(
 
     return glbfile, "Updating Visualization"
 
+
 # -------------------------------------------------------------------------
 # 6) Build Gradio UI
 # -------------------------------------------------------------------------
 
-if __name__ == '__main__':
-
+if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     print("Initializing and loading MVGGT model...")
-    
-    ckpt_path = 'ckpts/best/pytorch_model.bin'
+
+    ckpt_path = "ckpts/best/pytorch_model.bin"
     model = MVGGT(
         use_referring_segmentation=True,
-        train_conf=True, 
+        train_conf=True,
         ckpt=ckpt_path,
     )
 
     print(f"Loading checkpoint from {ckpt_path}...")
-    state_dict = torch.load(ckpt_path, map_location='cpu')
+    state_dict = torch.load(ckpt_path, map_location="cpu")
     if "state_dict" in state_dict:
         state_dict = state_dict["state_dict"]
     elif "model" in state_dict:
         state_dict = state_dict["model"]
-        
+
     msg = model.load_state_dict(state_dict, strict=False)
     print(f"Load result: {msg}")
     model.eval()
@@ -761,7 +818,7 @@ if __name__ == '__main__':
         target_dir_output = gr.Textbox(label="Target Dir", visible=False, value="None")
 
         gr.HTML(
-        """
+            """
         <div class="publication-header">
             <h1 class="publication-title">MVGGT: Multimodal Visual Geometry Grounded Transformer for Multiview 3D Referring Expression Segmentation</h1>
             
@@ -823,26 +880,30 @@ if __name__ == '__main__':
             </ol>
         </div>
         """
-    )
+        )
 
         with gr.Row():
             with gr.Column(scale=1):
                 with gr.Group():
                     gr.Markdown("## 1. Upload Media")
                     input_video = gr.Video(label="Upload Video", interactive=True)
-                    input_images = gr.File(file_count="multiple", label="Or Upload Images", interactive=True)
-                    text_prompt = gr.Textbox(
-                        label="Text Prompt", 
-                        placeholder="e.g. 'the red chair' or 'a wooden table'", 
+                    input_images = gr.File(
+                        file_count="multiple",
+                        label="Or Upload Images",
                         interactive=True,
-                        info="Describe the object you want to segment in 3D space."
+                    )
+                    text_prompt = gr.Textbox(
+                        label="Text Prompt",
+                        placeholder="e.g. 'the red chair' or 'a wooden table'",
+                        interactive=True,
+                        info="Describe the object you want to segment in 3D space.",
                     )
                     interval = gr.Number(
-                        None, 
-                        label='Frame/Image Interval', 
-                        info="Sampling interval. Video default: 1 FPS. Image default: 1 (all images)."
+                        None,
+                        label="Frame/Image Interval",
+                        info="Sampling interval. Video default: 1 FPS. Image default: 1 (all images).",
                     )
-                
+
                 image_gallery = gr.Gallery(
                     label="Image Preview",
                     columns=4,
@@ -854,52 +915,70 @@ if __name__ == '__main__':
 
             with gr.Column(scale=2):
                 gr.Markdown("## 2. View Reconstruction")
-                log_output = gr.Markdown("Please upload media and click Reconstruct.", elem_classes=["custom-log"])
-                reconstruction_output = gr.Model3D(
-                    height=480, 
-                    zoom_speed=0.5, 
-                    pan_speed=0.5, 
-                    label="3D Output",
-                    show_label=True
+                log_output = gr.Markdown(
+                    "Please upload media and click Reconstruct.",
+                    elem_classes=["custom-log"],
                 )
-                
+                reconstruction_output = gr.Model3D(
+                    height=480,
+                    zoom_speed=0.5,
+                    pan_speed=0.5,
+                    label="3D Output",
+                    show_label=True,
+                )
+
                 with gr.Row():
-                    submit_btn = gr.Button("Reconstruct", scale=3, variant="primary", size="lg")
-                    clear_btn = gr.ClearButton(
-                        scale=1,
-                        size="lg"
+                    submit_btn = gr.Button(
+                        "Reconstruct", scale=3, variant="primary", size="lg"
                     )
-                
+                    clear_btn = gr.ClearButton(scale=1, size="lg")
+
                 with gr.Group():
                     gr.Markdown("## 3. Adjust Visualization")
                     with gr.Row():
                         conf_thres = gr.Slider(
-                            minimum=0, 
-                            maximum=100, 
-                            value=10, 
-                            step=0.1, 
+                            minimum=0,
+                            maximum=100,
+                            value=10,
+                            step=0.1,
                             label="Confidence Threshold (%)",
-                            info="Filter points by confidence score."
+                            info="Filter points by confidence score.",
                         )
-                        show_cam = gr.Checkbox(label="Show Cameras", value=True, info="Display camera poses in 3D view")
+                        show_cam = gr.Checkbox(
+                            label="Show Cameras",
+                            value=True,
+                            info="Display camera poses in 3D view",
+                        )
                         apply_mask = gr.Checkbox(
-                            label="Apply Text Mask", 
+                            label="Apply Text Mask",
                             value=False,
-                            info="Highlight segmented object in red"
+                            info="Highlight segmented object in red",
                         )
                     frame_filter = gr.Dropdown(
-                        choices=["All"], 
-                        value="All", 
+                        choices=["All"],
+                        value="All",
                         label="Show Points from Frame",
-                        info="Filter points by source frame"
+                        info="Filter points by source frame",
                     )
 
         # Set clear button targets
-        clear_btn.add([input_video, input_images, reconstruction_output, log_output, target_dir_output, image_gallery, interval, text_prompt, apply_mask])
+        clear_btn.add(
+            [
+                input_video,
+                input_images,
+                reconstruction_output,
+                log_output,
+                target_dir_output,
+                image_gallery,
+                interval,
+                text_prompt,
+                apply_mask,
+            ]
+        )
 
-        submit_btn.click(fn=clear_fields, inputs=[], outputs=[reconstruction_output]).then(
-            fn=update_log, inputs=[], outputs=[log_output]
-        ).then(
+        submit_btn.click(
+            fn=clear_fields, inputs=[], outputs=[reconstruction_output]
+        ).then(fn=update_log, inputs=[], outputs=[log_output]).then(
             fn=gradio_demo,
             inputs=[
                 target_dir_output,
@@ -911,7 +990,9 @@ if __name__ == '__main__':
             ],
             outputs=[reconstruction_output, log_output, frame_filter],
         ).then(
-            fn=lambda: "False", inputs=[], outputs=[is_example]  # set is_example to "False"
+            fn=lambda: "False",
+            inputs=[],
+            outputs=[is_example],  # set is_example to "False"
         )
 
         # -------------------------------------------------------------------------
@@ -941,7 +1022,7 @@ if __name__ == '__main__':
             ],
             [reconstruction_output, log_output],
         )
-    
+
         show_cam.change(
             update_visualization,
             [
@@ -954,7 +1035,7 @@ if __name__ == '__main__':
             ],
             [reconstruction_output, log_output],
         )
-        
+
         apply_mask.change(
             update_visualization,
             [
@@ -974,12 +1055,22 @@ if __name__ == '__main__':
         input_video.change(
             fn=update_gallery_on_upload,
             inputs=[input_video, input_images, interval],
-            outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
+            outputs=[
+                reconstruction_output,
+                target_dir_output,
+                image_gallery,
+                log_output,
+            ],
         )
         input_images.change(
             fn=update_gallery_on_upload,
             inputs=[input_video, input_images, interval],
-            outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
+            outputs=[
+                reconstruction_output,
+                target_dir_output,
+                image_gallery,
+                log_output,
+            ],
         )
 
     demo.queue(max_size=20).launch(show_error=True, share=True)

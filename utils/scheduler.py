@@ -3,7 +3,6 @@ from omegaconf import OmegaConf
 
 from utils.registry import Registry
 
-
 SCHEDULERS = Registry("schedulers")
 
 
@@ -123,7 +122,7 @@ class OneCycleLR(lr_scheduler.OneCycleLR):
             if not isinstance(max_lr, list):
                 # max_lr = [max_lr * pg.get("lr_scale", 1.0) for pg in optimizer.param_groups]
                 max_lr = [min(max_lr, pg.get("lr")) for pg in optimizer.param_groups]
-            
+
             assert len(max_lr) == len(optimizer.param_groups)
 
         super().__init__(

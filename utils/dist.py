@@ -12,7 +12,6 @@ import torch
 import torch.distributed as dist
 from torch import optim as optim
 
-
 try:
     from torch._six import inf
 except ImportError:
@@ -583,12 +582,15 @@ class NativeScalerWithGradNormCount:
     def load_state_dict(self, state_dict):
         self._scaler.load_state_dict(state_dict)
 
+
 def generate_per_rank_generator(device):
     # this way, the randperm will be different for each rank, but deterministic given a fixed number of forward passes (tracked by self.random_generator)
     # and to ensure determinism when resuming from a checkpoint, we only need to save self.random_generator to state_dict
     # generate a per-rank random seed
-    per_forward_pass_seed = torch.randint(0, 2 ** 32, (1,)).item()
-    world_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    per_forward_pass_seed = torch.randint(0, 2**32, (1,)).item()
+    world_rank = (
+        torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    )
     per_rank_seed = per_forward_pass_seed + world_rank
 
     # Set the seed for the random generator

@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+
 def se3_inverse(T):
     """
     Computes the inverse of a batch of SE(3) matrices.
@@ -12,10 +13,15 @@ def se3_inverse(T):
         t = T[..., :3, 3].unsqueeze(-1)
         R_inv = R.transpose(-2, -1)
         t_inv = -torch.matmul(R_inv, t)
-        T_inv = torch.cat([
-            torch.cat([R_inv, t_inv], dim=-1),
-            torch.tensor([0, 0, 0, 1], device=T.device, dtype=T.dtype).repeat(*T.shape[:-2], 1, 1)
-        ], dim=-2)
+        T_inv = torch.cat(
+            [
+                torch.cat([R_inv, t_inv], dim=-1),
+                torch.tensor([0, 0, 0, 1], device=T.device, dtype=T.dtype).repeat(
+                    *T.shape[:-2], 1, 1
+                ),
+            ],
+            dim=-2,
+        )
     else:
         R = T[..., :3, :3]
         t = T[..., :3, 3, np.newaxis]
@@ -31,20 +37,22 @@ def se3_inverse(T):
 
     return T_inv
 
+
 def get_pixel(H, W):
     # get 2D pixels (u, v) for image_a in cam_a pixel space
     u_a, v_a = np.meshgrid(np.arange(W), np.arange(H))
     # u_a = np.flip(u_a, axis=1)
     # v_a = np.flip(v_a, axis=0)
-    pixels_a = np.stack([
-        u_a.flatten() + 0.5, 
-        v_a.flatten() + 0.5, 
-        np.ones_like(u_a.flatten())
-    ], axis=0)
-    
+    pixels_a = np.stack(
+        [u_a.flatten() + 0.5, v_a.flatten() + 0.5, np.ones_like(u_a.flatten())], axis=0
+    )
+
     return pixels_a
 
-def depthmap_to_absolute_camera_coordinates(depthmap, camera_intrinsics, camera_pose, z_far=0, **kw):
+
+def depthmap_to_absolute_camera_coordinates(
+    depthmap, camera_intrinsics, camera_pose, z_far=0, **kw
+):
     """
     Args:
         - depthmap (HxW array):
@@ -56,7 +64,7 @@ def depthmap_to_absolute_camera_coordinates(depthmap, camera_intrinsics, camera_
     if z_far > 0:
         valid_mask = valid_mask & (depthmap < z_far)
 
-    X_world = X_cam # default
+    X_world = X_cam  # default
     if camera_pose is not None:
         # R_cam2world = np.float32(camera_params["R_cam2world"])
         # t_cam2world = np.float32(camera_params["t_cam2world"]).squeeze()
@@ -64,7 +72,9 @@ def depthmap_to_absolute_camera_coordinates(depthmap, camera_intrinsics, camera_
         t_cam2world = camera_pose[:3, 3]
 
         # Express in absolute coordinates (invalid depth values)
-        X_world = np.einsum("ik, vuk -> vui", R_cam2world, X_cam) + t_cam2world[None, None, :]
+        X_world = (
+            np.einsum("ik, vuk -> vui", R_cam2world, X_cam) + t_cam2world[None, None, :]
+        )
 
     return X_world, valid_mask
 
@@ -100,10 +110,11 @@ def depthmap_to_camera_coordinates(depthmap, camera_intrinsics, pseudo_focal=Non
     X_cam = np.stack((x_cam, y_cam, z_cam), axis=-1).astype(np.float32)
 
     # Mask for valid coordinates
-    valid_mask = (depthmap > 0.0)
+    valid_mask = depthmap > 0.0
     # Invalid any depth > 80m
     valid_mask = valid_mask
     return X_cam, valid_mask
+
 
 def homogenize_points(
     points,
@@ -112,21 +123,29 @@ def homogenize_points(
     return torch.cat([points, torch.ones_like(points[..., :1])], dim=-1)
 
 
-def get_gt_warp(depth1, depth2, T_1to2, K1, K2, depth_interpolation_mode = 'bilinear', relative_depth_error_threshold = 0.05, H = None, W = None):
-    
+def get_gt_warp(
+    depth1,
+    depth2,
+    T_1to2,
+    K1,
+    K2,
+    depth_interpolation_mode="bilinear",
+    relative_depth_error_threshold=0.05,
+    H=None,
+    W=None,
+):
+
     if H is None:
-        B,H,W = depth1.shape
+        B, H, W = depth1.shape
     else:
         B = depth1.shape[0]
     with torch.no_grad():
         x1_n = torch.meshgrid(
             *[
-                torch.linspace(
-                    -1 + 1 / n, 1 - 1 / n, n, device=depth1.device
-                )
+                torch.linspace(-1 + 1 / n, 1 - 1 / n, n, device=depth1.device)
                 for n in (B, H, W)
             ],
-            indexing = 'ij'
+            indexing="ij",
         )
         x1_n = torch.stack((x1_n[2], x1_n[1]), dim=-1).reshape(B, H * W, 2)
         mask, x2 = warp_kpts(
@@ -136,15 +155,27 @@ def get_gt_warp(depth1, depth2, T_1to2, K1, K2, depth_interpolation_mode = 'bili
             T_1to2.double(),
             K1.double(),
             K2.double(),
-            depth_interpolation_mode = depth_interpolation_mode,
-            relative_depth_error_threshold = relative_depth_error_threshold,
+            depth_interpolation_mode=depth_interpolation_mode,
+            relative_depth_error_threshold=relative_depth_error_threshold,
         )
         prob = mask.float().reshape(B, H, W)
         x2 = x2.reshape(B, H, W, 2)
         return x2, prob
 
+
 @torch.no_grad()
-def warp_kpts(kpts0, depth0, depth1, T_0to1, K0, K1, smooth_mask = False, return_relative_depth_error = False, depth_interpolation_mode = "bilinear", relative_depth_error_threshold = 0.05):
+def warp_kpts(
+    kpts0,
+    depth0,
+    depth1,
+    T_0to1,
+    K0,
+    K1,
+    smooth_mask=False,
+    return_relative_depth_error=False,
+    depth_interpolation_mode="bilinear",
+    relative_depth_error_threshold=0.05,
+):
     """Warp kpts0 from I0 to I1 with depth, K and Rt
     Also check covisibility and depth consistency.
     Depth is consistent if relative error < 0.2 (hard-coded).
@@ -169,26 +200,44 @@ def warp_kpts(kpts0, depth0, depth1, T_0to1, K0, K1, smooth_mask = False, return
         # Inspired by approach in inloc, try to fill holes from bilinear interpolation by nearest neighbour interpolation
         if smooth_mask:
             raise NotImplementedError("Combined bilinear and NN warp not implemented")
-        valid_bilinear, warp_bilinear = warp_kpts(kpts0, depth0, depth1, T_0to1, K0, K1, 
-                  smooth_mask = smooth_mask, 
-                  return_relative_depth_error = return_relative_depth_error, 
-                  depth_interpolation_mode = "bilinear",
-                  relative_depth_error_threshold = relative_depth_error_threshold)
-        valid_nearest, warp_nearest = warp_kpts(kpts0, depth0, depth1, T_0to1, K0, K1, 
-                  smooth_mask = smooth_mask, 
-                  return_relative_depth_error = return_relative_depth_error, 
-                  depth_interpolation_mode = "nearest-exact",
-                  relative_depth_error_threshold = relative_depth_error_threshold)
-        nearest_valid_bilinear_invalid = (~valid_bilinear).logical_and(valid_nearest) 
+        valid_bilinear, warp_bilinear = warp_kpts(
+            kpts0,
+            depth0,
+            depth1,
+            T_0to1,
+            K0,
+            K1,
+            smooth_mask=smooth_mask,
+            return_relative_depth_error=return_relative_depth_error,
+            depth_interpolation_mode="bilinear",
+            relative_depth_error_threshold=relative_depth_error_threshold,
+        )
+        valid_nearest, warp_nearest = warp_kpts(
+            kpts0,
+            depth0,
+            depth1,
+            T_0to1,
+            K0,
+            K1,
+            smooth_mask=smooth_mask,
+            return_relative_depth_error=return_relative_depth_error,
+            depth_interpolation_mode="nearest-exact",
+            relative_depth_error_threshold=relative_depth_error_threshold,
+        )
+        nearest_valid_bilinear_invalid = (~valid_bilinear).logical_and(valid_nearest)
         warp = warp_bilinear.clone()
-        warp[nearest_valid_bilinear_invalid] = warp_nearest[nearest_valid_bilinear_invalid]
+        warp[nearest_valid_bilinear_invalid] = warp_nearest[
+            nearest_valid_bilinear_invalid
+        ]
         valid = valid_bilinear | valid_nearest
         return valid, warp
-        
-        
-    kpts0_depth = F.grid_sample(depth0[:, None], kpts0[:, :, None], mode = depth_interpolation_mode, align_corners=False)[
-        :, 0, :, 0
-    ]
+
+    kpts0_depth = F.grid_sample(
+        depth0[:, None],
+        kpts0[:, :, None],
+        mode=depth_interpolation_mode,
+        align_corners=False,
+    )[:, 0, :, 0]
     kpts0 = torch.stack(
         (w * (kpts0[..., 0] + 1) / 2, h * (kpts0[..., 1] + 1) / 2), dim=-1
     )  # [-1+1/h, 1-1/h] -> [0.5, h-0.5]
@@ -229,16 +278,19 @@ def warp_kpts(kpts0, depth0, depth1, T_0to1, K0, K1, smooth_mask = False, return
     # w_kpts0[~covisible_mask, :] = -5 # xd
 
     w_kpts0_depth = F.grid_sample(
-        depth1[:, None], w_kpts0[:, :, None], mode=depth_interpolation_mode, align_corners=False
+        depth1[:, None],
+        w_kpts0[:, :, None],
+        mode=depth_interpolation_mode,
+        align_corners=False,
     )[:, 0, :, 0]
-    
+
     relative_depth_error = (
         (w_kpts0_depth - w_kpts0_depth_computed) / w_kpts0_depth
     ).abs()
     if not smooth_mask:
         consistent_mask = relative_depth_error < relative_depth_error_threshold
     else:
-        consistent_mask = (-relative_depth_error/smooth_mask).exp()
+        consistent_mask = (-relative_depth_error / smooth_mask).exp()
     valid_mask = nonzero_mask * covisible_mask * consistent_mask
     if return_relative_depth_error:
         return relative_depth_error, w_kpts0
@@ -247,7 +299,7 @@ def warp_kpts(kpts0, depth0, depth1, T_0to1, K0, K1, smooth_mask = False, return
 
 
 def geotrf(Trf, pts, ncol=None, norm=False):
-    """ Apply a geometric transformation to a list of 3-D points.
+    """Apply a geometric transformation to a list of 3-D points.
 
     H: 3x3 or 4x4 projection matrix (typically a Homography)
     p: numpy/torch/tuple of coordinates. Shape must be (...,2) or (...,3)
@@ -268,19 +320,26 @@ def geotrf(Trf, pts, ncol=None, norm=False):
     ncol = ncol or pts.shape[-1]
 
     # optimized code
-    if (isinstance(Trf, torch.Tensor) and isinstance(pts, torch.Tensor) and
-            Trf.ndim == 3 and pts.ndim == 4):
+    if (
+        isinstance(Trf, torch.Tensor)
+        and isinstance(pts, torch.Tensor)
+        and Trf.ndim == 3
+        and pts.ndim == 4
+    ):
         d = pts.shape[3]
         if Trf.shape[-1] == d:
             pts = torch.einsum("bij, bhwj -> bhwi", Trf, pts)
         elif Trf.shape[-1] == d + 1:
-            pts = torch.einsum("bij, bhwj -> bhwi", Trf[:, :d, :d], pts) + Trf[:, None, None, :d, d]
+            pts = (
+                torch.einsum("bij, bhwj -> bhwi", Trf[:, :d, :d], pts)
+                + Trf[:, None, None, :d, d]
+            )
         else:
-            raise ValueError(f'bad shape, not ending with 3 or 4, for {pts.shape=}')
+            raise ValueError(f"bad shape, not ending with 3 or 4, for {pts.shape=}")
     else:
         if Trf.ndim >= 3:
             n = Trf.ndim - 2
-            assert Trf.shape[:n] == pts.shape[:n], 'batch size does not match'
+            assert Trf.shape[:n] == pts.shape[:n], "batch size does not match"
             Trf = Trf.reshape(-1, Trf.shape[-2], Trf.shape[-1])
 
             if pts.ndim > Trf.ndim:
@@ -311,21 +370,26 @@ def geotrf(Trf, pts, ncol=None, norm=False):
 
 
 def inv(mat):
-    """ Invert a torch or numpy matrix
-    """
+    """Invert a torch or numpy matrix"""
     if isinstance(mat, torch.Tensor):
         return torch.linalg.inv(mat)
     if isinstance(mat, np.ndarray):
         return np.linalg.inv(mat)
-    raise ValueError(f'bad matrix type = {type(mat)}')
+    raise ValueError(f"bad matrix type = {type(mat)}")
+
 
 def opencv_camera_to_plucker(poses, K, H, W):
     device = poses.device
     B = poses.shape[0]
 
-    pixel = torch.from_numpy(get_pixel(H, W).astype(np.float32)).to(device).T.reshape(H, W, 3)[None].repeat(B, 1, 1, 1)         # (3, H, W)
-    pixel = torch.einsum('bij, bhwj -> bhwi', torch.inverse(K), pixel)
-    ray_directions = torch.einsum('bij, bhwj -> bhwi', poses[..., :3, :3], pixel)
+    pixel = (
+        torch.from_numpy(get_pixel(H, W).astype(np.float32))
+        .to(device)
+        .T.reshape(H, W, 3)[None]
+        .repeat(B, 1, 1, 1)
+    )  # (3, H, W)
+    pixel = torch.einsum("bij, bhwj -> bhwi", torch.inverse(K), pixel)
+    ray_directions = torch.einsum("bij, bhwj -> bhwi", poses[..., :3, :3], pixel)
 
     ray_origins = poses[..., :3, 3][:, None, None].repeat(1, H, W, 1)
 
@@ -336,10 +400,16 @@ def opencv_camera_to_plucker(poses, K, H, W):
     return plucker_ray
 
 
-def depth_edge(depth: torch.Tensor, atol: float = None, rtol: float = None, kernel_size: int = 3, mask: torch.Tensor = None) -> torch.BoolTensor:
+def depth_edge(
+    depth: torch.Tensor,
+    atol: float = None,
+    rtol: float = None,
+    kernel_size: int = 3,
+    mask: torch.Tensor = None,
+) -> torch.BoolTensor:
     """
     Compute the edge mask of a depth map. The edge is defined as the pixels whose neighbors have a large difference in depth.
-    
+
     Args:
         depth (torch.Tensor): shape (..., height, width), linear depth map
         atol (float): absolute tolerance
@@ -354,9 +424,21 @@ def depth_edge(depth: torch.Tensor, atol: float = None, rtol: float = None, kern
         mask = mask.reshape(-1, 1, *shape[-2:])
 
     if mask is None:
-        diff = (F.max_pool2d(depth, kernel_size, stride=1, padding=kernel_size // 2) + F.max_pool2d(-depth, kernel_size, stride=1, padding=kernel_size // 2))
+        diff = F.max_pool2d(
+            depth, kernel_size, stride=1, padding=kernel_size // 2
+        ) + F.max_pool2d(-depth, kernel_size, stride=1, padding=kernel_size // 2)
     else:
-        diff = (F.max_pool2d(torch.where(mask, depth, -torch.inf), kernel_size, stride=1, padding=kernel_size // 2) + F.max_pool2d(torch.where(mask, -depth, -torch.inf), kernel_size, stride=1, padding=kernel_size // 2))
+        diff = F.max_pool2d(
+            torch.where(mask, depth, -torch.inf),
+            kernel_size,
+            stride=1,
+            padding=kernel_size // 2,
+        ) + F.max_pool2d(
+            torch.where(mask, -depth, -torch.inf),
+            kernel_size,
+            stride=1,
+            padding=kernel_size // 2,
+        )
 
     edge = torch.zeros_like(depth, dtype=torch.bool)
     if atol is not None:

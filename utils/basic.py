@@ -1,24 +1,26 @@
+import itertools
+import logging
 import os
 import random
+from collections import defaultdict
+
 import numpy as np
 import torch
 import torch.distributed as dist
 from omegaconf import OmegaConf
-import logging
-from prettytable import PrettyTable
-import itertools
-from collections import defaultdict
 from PIL import Image
+from prettytable import PrettyTable
+
 
 def seed_anything(seed: int, deterministic=False):
-    os.environ['PYTHONHASHSEED'] = str(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-    if deterministic:   # https://pytorch.org/docs/stable/notes/randomness.html
+    if deterministic:  # https://pytorch.org/docs/stable/notes/randomness.html
         torch.use_deterministic_algorithms(True)
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
@@ -26,7 +28,7 @@ def seed_anything(seed: int, deterministic=False):
         torch.use_deterministic_algorithms(False)
         torch.backends.cudnn.deterministic = False
         # torch.backends.cudnn.benchmark = True
-        torch.backends.cudnn.benchmark = False          ##############  if it is hard to select a best algorithm (to much resolution for convolution), this is much faster!
+        torch.backends.cudnn.benchmark = False  ##############  if it is hard to select a best algorithm (to much resolution for convolution), this is much faster!
 
 
 def colmap_to_opencv_intrinsics(K):
@@ -54,6 +56,7 @@ def opencv_to_colmap_intrinsics(K):
     K[1, 2] += 0.5
     return K
 
+
 def is_logging_process():
     return not dist.is_initialized() or dist.get_rank() == 0
 
@@ -65,22 +68,22 @@ def get_logger(cfg, name=None):
             OmegaConf.to_container(cfg.job_logging_cfg, resolve=True)
         )
         return logging.getLogger(name)
-    
+
 
 def count_parameters(model, top_k=15):
     table = PrettyTable([f"Modules (only show top {top_k} modules)", "Parameters"])
     total_params = 0
-    param_count = defaultdict(int) 
+    param_count = defaultdict(int)
 
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
 
-        top_level_module = name.split('.')[0]
-        
+        top_level_module = name.split(".")[0]
+
         params = parameter.numel()
         param_count[top_level_module] += params
-        
+
         total_params += params
 
     sorted_params = sorted(param_count.items(), key=lambda x: x[1], reverse=True)
@@ -92,14 +95,15 @@ def count_parameters(model, top_k=15):
     print(f"Total Trainable Params: {total_params}")
     return total_params
 
+
 def tensor_to_pil(tensor):
     """
-    Converts a PyTorch tensor to a PIL image. Automatically moves the channel dimension 
+    Converts a PyTorch tensor to a PIL image. Automatically moves the channel dimension
     (if it has size 3) to the last axis before converting.
 
     Args:
         tensor (torch.Tensor): Input tensor. Expected shape can be [C, H, W], [H, W, C], or [H, W].
-    
+
     Returns:
         PIL.Image: The converted PIL image.
     """
@@ -116,20 +120,20 @@ def array_to_pil(array):
     Converts a NumPy array to a PIL image. Automatically:
         - Squeezes dimensions of size 1.
         - Moves the channel dimension (if it has size 3) to the last axis.
-    
+
     Args:
         array (np.ndarray): Input array. Expected shape can be [C, H, W], [H, W, C], or [H, W].
-    
+
     Returns:
         PIL.Image: The converted PIL image.
     """
     # Remove singleton dimensions
     array = np.squeeze(array)
-    
+
     # Ensure the array has the channel dimension as the last axis
     if array.ndim == 3 and array.shape[0] == 3:  # If the channel is the first axis
         array = np.transpose(array, (1, 2, 0))  # Move channel to the last axis
-    
+
     # Handle single-channel grayscale images
     if array.ndim == 2:  # [H, W]
         return Image.fromarray((array * 255).astype(np.uint8), mode="L")
@@ -142,11 +146,11 @@ def array_to_pil(array):
 def find_best_alignment(gt_normal, pred_normal):
     """
     Find the best operation to align gt_normal to pred_normal.
-    
+
     Args:
     - gt_normal: Tensor of shape (N, 3), GT normal vectors.
     - pred_normal: Tensor of shape (N, 3), predicted normal vectors.
-    
+
     Returns:
     - best_perm: The best xyz axis permutation (e.g., (0, 1, 2)).
     - best_signs: The best sign adjustments (e.g., [1, -1, 1]).
@@ -157,14 +161,16 @@ def find_best_alignment(gt_normal, pred_normal):
     # All possible sign combinations (+1, -1)
     signs = list(itertools.product([1, -1], repeat=3))
 
-    best_error = float('inf')
+    best_error = float("inf")
     best_perm = None
     best_signs = None
 
     for perm in permutations:
         for sign in signs:
             # Adjust the order and signs of gt_normal
-            transformed_gt = gt_normal[:, perm] * torch.tensor(sign, device=gt_normal.device)
+            transformed_gt = gt_normal[:, perm] * torch.tensor(
+                sign, device=gt_normal.device
+            )
 
             # Calculate L2 norm error
             error = torch.norm(transformed_gt - pred_normal, dim=1).mean().item()
