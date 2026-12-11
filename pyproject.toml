@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "mvggt"
 version = "0.0.0"
@@ -30,6 +34,9 @@ demo = [
     "spaces",
     "trimesh",
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = ["mvggt", "datasets", "trainers", "utils"]
 
 [[tool.uv.index]]
 name = "pypi"

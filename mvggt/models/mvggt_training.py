@@ -163,6 +163,7 @@ class MVGGT(nn.Module):
             text_model_name='./ckpts/roberta-base',
             freeze_visual_modules=False,
             use_masked_attn=True,
+            eval_last_mask_only=False,
         ):
         super().__init__()
 
@@ -279,6 +280,7 @@ class MVGGT(nn.Module):
         #   Referring Segmentation
         # --------------------------------
         self.use_referring_segmentation = use_referring_segmentation
+        self.eval_last_mask_only = eval_last_mask_only
         if self.use_referring_segmentation:
             self.text_encoder = RobertaModel.from_pretrained(text_model_name, add_pooling_layer=False)
             roberta_dim = self.text_encoder.config.hidden_size
@@ -483,10 +485,12 @@ class MVGGT(nn.Module):
                     multimodal_hidden = multimodal_hidden + (self.res_gate(x_residual) * x_residual)
 
                     # Mask Prediction
-                    multimodal_hidden_reshaped = multimodal_hidden.reshape(B*N, hw, -1)
-                    mask_pred = self.predict_mask(multimodal_hidden_reshaped, H, W)
-                    mask_pred = mask_pred.reshape(B, N, H, W)
-                    layer_mask_preds.append(mask_pred)
+                    is_last_fusion = local_idx == len(self.multimodal_decoder) - 1
+                    if self.training or not self.eval_last_mask_only or is_last_fusion:
+                        multimodal_hidden_reshaped = multimodal_hidden.reshape(B*N, hw, -1)
+                        mask_pred = self.predict_mask(multimodal_hidden_reshaped, H, W)
+                        mask_pred = mask_pred.reshape(B, N, H, W)
+                        layer_mask_preds.append(mask_pred)
                     
                     injection_idx = local_idx
                     if injection_idx < len(self.controlnet_injectors):
@@ -542,7 +546,8 @@ class MVGGT(nn.Module):
         output = {}
 
         if self.use_referring_segmentation:
-            output['layer_referring_mask_preds'] = layer_mask_preds[:-1]
+            if len(layer_mask_preds) > 1:
+                output['layer_referring_mask_preds'] = layer_mask_preds[:-1]
             output['referring_mask_pred'] = layer_mask_preds[-1]
 
         with torch.amp.autocast(device_type='cuda', enabled=False):

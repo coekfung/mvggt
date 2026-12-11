@@ -11,6 +11,7 @@ model:
     ckpt: null
     use_referring_segmentation: true
     freeze_visual_modules: false
+    eval_last_mask_only: false
 loss:
     train_loss: 
         _target_: mvggt.models.loss.MVGGTLoss
