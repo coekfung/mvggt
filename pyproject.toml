@@ -1,0 +1,37 @@
+[project]
+name = "mvggt"
+version = "0.0.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "accelerate==1.10.1",
+    "easydict",
+    "h5py",
+    "huggingface-hub==0.35.0",
+    "hydra-core",
+    "numpy==1.26.4",
+    "opencv-python",
+    "pandas==2.3.2",
+    "pillow==11.3.0",
+    "plyfile",
+    "prettytable",
+    "rich",
+    "safetensors",
+    "scipy",
+    "torch==2.15.0",
+    "torchvision==0.29.2",
+    "tqdm",
+    "transformers==4.56.2",
+]
+
+[project.optional-dependencies]
+demo = [
+    "gradio==5.49.1",
+    "matplotlib",
+    "spaces",
+    "trimesh",
+]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
