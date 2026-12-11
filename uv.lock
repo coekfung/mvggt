@@ -663,6 +663,11 @@ demo = [
     { name = "trimesh" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "ruff" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = "==1.10.1" },
@@ -689,6 +694,9 @@ requires-dist = [
     { name = "trimesh", marker = "extra == 'demo'" },
 ]
 provides-extras = ["demo"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "ruff" }]
 
 [[package]]
 name = "networkx"

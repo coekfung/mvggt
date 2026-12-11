@@ -35,6 +35,21 @@ demo = [
     "trimesh",
 ]
 
+[dependency-groups]
+dev = [
+    "ruff",
+]
+
+[tool.ruff]
+line-length = 88
+extend-exclude = ["IntellijSpace"]
+
+[tool.ruff.lint]
+select = ["I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mvggt", "datasets", "trainers", "utils"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["mvggt", "datasets", "trainers", "utils"]
 
