@@ -146,11 +146,7 @@ class BaseTrainer:
             if self.cfg.train.iters_per_epoch > 0
             else len(self.train_loader)
         )
-        self.iters_per_test = (
-            self.cfg.test.iters_per_test
-            if self.cfg.test.iters_per_test > 0
-            else len(self.test_loader)
-        )
+        self.iters_per_test = self.cfg.test.iters_per_test
         self.cfg.train.lr_scheduler.total_steps = (
             self.cfg.train.num_epoch * self.iters_per_epoch
         )
@@ -254,6 +250,7 @@ class BaseTrainer:
         best_val_metric = -float("inf")  # For metrics like IoU, higher is better
         best_model_path = None
 
+        val_interval = self.cfg.train.get("val_interval", 1)
         for epoch in range(self.first_epoch, self.cfg.train.num_epoch):
             torch.cuda.reset_peak_memory_stats()
 
@@ -261,21 +258,28 @@ class BaseTrainer:
 
             train_stats = self.train_one_epoch(epoch)
 
-            # Perform validation at the end of each epoch
-            val_stats, current_epoch_details = self.validate(epoch)
+            # Perform validation every val_interval epochs and on the final epoch
+            should_validate = (
+                epoch + 1
+            ) % val_interval == 0 or epoch == self.cfg.train.num_epoch - 1
+            val_stats = {}
+            if should_validate:
+                val_stats, current_epoch_details = self.validate(epoch)
 
-            # Logic to save best model based on IoU score
-            current_val_metric = val_stats.get("refer_iou_score", -1.0)
-            if current_val_metric > best_val_metric:
-                best_val_metric = current_val_metric
-                best_model_path = os.path.join(
-                    self.cfg.log.ckpt_dir,
-                    "best_model",
-                )
-                self.accelerator.save_state(best_model_path, safe_serialization=False)
-                self.log_info(
-                    f"Saved best model at epoch {epoch} with val_metric: {best_val_metric:.4f}"
-                )
+                # Logic to save best model based on IoU score
+                current_val_metric = val_stats.get("refer_iou_score", -1.0)
+                if current_val_metric > best_val_metric:
+                    best_val_metric = current_val_metric
+                    best_model_path = os.path.join(
+                        self.cfg.log.ckpt_dir,
+                        "best_model",
+                    )
+                    self.accelerator.save_state(
+                        best_model_path, safe_serialization=False
+                    )
+                    self.log_info(
+                        f"Saved best model at epoch {epoch} with val_metric: {best_val_metric:.4f}"
+                    )
 
             self.accelerator.wait_for_everyone()
 
@@ -648,7 +652,8 @@ class BaseTrainer:
             dtype=torch.long,
         )
 
-        dist.all_reduce(stats_tensor, op=dist.ReduceOp.SUM)
+        if dist.is_initialized():
+            dist.all_reduce(stats_tensor, op=dist.ReduceOp.SUM)
 
         # Calculate and log unique/multiple accuracy metrics
         final_metrics = {
@@ -1298,7 +1303,8 @@ class BaseTrainer:
         total_samples_tensor = torch.tensor(
             total_samples, device=self.accelerator.device
         )
-        dist.all_reduce(total_samples_tensor, op=dist.ReduceOp.SUM)
+        if dist.is_initialized():
+            dist.all_reduce(total_samples_tensor, op=dist.ReduceOp.SUM)
         total_samples_all_gpus = total_samples_tensor.item()
 
         self.log_info(
@@ -2031,7 +2037,27 @@ class BaseTrainer:
             start_epoch = 0
         else:
             self.log_info(f"Resuming from checkpoint {path}")
-            self.accelerator.load_state(path)
+            has_optimizer = os.path.exists(os.path.join(path, "optimizer.bin"))
+            if has_optimizer and not self.cfg.train.get("eval_only", False):
+                self.accelerator.load_state(path)
+            else:
+                safetensors_path = os.path.join(path, "model.safetensors")
+                bin_path = os.path.join(path, "pytorch_model.bin")
+                if os.path.exists(safetensors_path):
+                    from safetensors.torch import load_file
+
+                    state_dict = load_file(safetensors_path)
+                elif os.path.exists(bin_path):
+                    state_dict = torch.load(
+                        bin_path, map_location="cpu", weights_only=False
+                    )
+                else:
+                    self.accelerator.load_state(path)
+                    state_dict = None
+                if state_dict is not None:
+                    unwrapped = self.accelerator.unwrap_model(self.model)
+                    res = unwrapped.load_state_dict(state_dict, strict=True)
+                    self.log_info(f"Loaded model weights from {path}: {res}")
 
             # Try to parse epoch from path, otherwise default to 0 for fine-tuning or evaluation.
             try:

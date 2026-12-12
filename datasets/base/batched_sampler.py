@@ -4,6 +4,7 @@
 # --------------------------------------------------------
 # Random sampling under a constraint
 # --------------------------------------------------------
+import math
 from typing import Any, Callable, Generic, Iterable, List, Optional, TypeVar, Union
 
 import numpy as np
@@ -238,11 +239,8 @@ class DynamicBatchSampler(Sampler):
                 break  # End of sampler's iterator
 
     def __len__(self):
-        # Return a large dummy length
-        # return 1000000
-        return (
-            len(self.sampler) // self.image_num_range[0]
-        )  # dummy value because of dynamic batchsize
+        batch_size = max(1, self.max_img_per_gpu // self.image_num_range[0])
+        return math.ceil(len(self.sampler) / batch_size)
 
 
 class DynamicDistributedSampler(DistributedSampler):

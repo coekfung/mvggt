@@ -202,6 +202,8 @@ def move_to_device(batch, device):
             return batch.to(device)
         elif isinstance(batch, list):
             return [move_to_device(item, device) for item in batch]
+        elif isinstance(batch, tuple):
+            return tuple(move_to_device(item, device) for item in batch)
         elif isinstance(batch, dict):
             return {key: move_to_device(value, device) for key, value in batch.items()}
         else:
