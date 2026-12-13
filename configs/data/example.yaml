@@ -15,6 +15,7 @@ train_dataset:
             _target_: datasets.base.transforms.JitterJpegLossBlurring
         aug_focal: 0.9
         mode: 'train'
+        use_distractor_pair: false
 
 train_dataloader:
     drop_last: True

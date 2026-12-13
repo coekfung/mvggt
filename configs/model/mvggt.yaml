@@ -12,10 +12,16 @@ model:
     use_referring_segmentation: true
     freeze_visual_modules: false
     eval_last_mask_only: false
+    use_voxel_contrastive: false
+    contrastive_proj_dim: 256
 loss:
     train_loss: 
         _target_: mvggt.models.loss.MVGGTLoss
         train_conf: false
+        neg_seg_weight: 1.0
+        contrastive_loss_weight: 0.0
+        contrastive_voxel_size: 0.1
+        contrastive_temp: 0.07
 
     test_loss:
         _target_: mvggt.models.loss.MVGGTLoss

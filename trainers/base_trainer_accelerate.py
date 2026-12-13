@@ -2056,8 +2056,14 @@ class BaseTrainer:
                     state_dict = None
                 if state_dict is not None:
                     unwrapped = self.accelerator.unwrap_model(self.model)
-                    res = unwrapped.load_state_dict(state_dict, strict=True)
+                    is_eval_only = self.cfg.train.get("eval_only", False)
+                    res = unwrapped.load_state_dict(state_dict, strict=is_eval_only)
                     self.log_info(f"Loaded model weights from {path}: {res}")
+                    if not is_eval_only and res.unexpected_keys:
+                        raise RuntimeError(
+                            f"Unexpected keys when loading checkpoint {path}: "
+                            f"{res.unexpected_keys}"
+                        )
 
             # Try to parse epoch from path, otherwise default to 0 for fine-tuning or evaluation.
             try:

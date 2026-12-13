@@ -5,7 +5,9 @@ sys.path.append(".")
 import json
 import os
 import os.path as osp
+from collections import defaultdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -32,6 +34,7 @@ class ScannetDataset(BaseDataset):
         text_model_name="./ckpts/roberta-base",
         text_max_len=64,
         dataset_source="scanrefer",
+        use_distractor_pair=False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -45,6 +48,7 @@ class ScannetDataset(BaseDataset):
         self.dataset_source = dataset_source
         self.max_distance = max_distance
         self.neg_frame_ratio = 0.5
+        self.use_distractor_pair = use_distractor_pair
 
         # Initialize tokenizer
         self.tokenizer = AutoTokenizer.from_pretrained(
@@ -169,6 +173,7 @@ class ScannetDataset(BaseDataset):
                         "scene_id": scene_id,
                         "scene_idx": scene_idx,
                         "object_id": ann["object_id"],
+                        "object_name": ann.get("object_name", ""),
                         "ann_id": ann["ann_id"],
                         "description": ann["description"],
                     }
@@ -219,6 +224,23 @@ class ScannetDataset(BaseDataset):
         self.scene_frame_indices_cache = {}
         self._missing_scene_frame_indices = set()
         self._current_target_id = None
+        self._current_neg_id = None
+        self._pair_index = None
+
+        if self.mode == "train" and self.use_distractor_pair:
+            by_scene_cls = defaultdict(lambda: defaultdict(list))
+            by_scene = defaultdict(lambda: defaultdict(list))
+            for sample_idx, sample in enumerate(self.all_samples):
+                scene_id = sample["scene_id"]
+                object_id = sample["object_id"]
+                object_name = sample["object_name"]
+                by_scene[scene_id][object_id].append(sample_idx)
+                if object_name:
+                    by_scene_cls[(scene_id, object_name)][object_id].append(sample_idx)
+            self._pair_index = SimpleNamespace(
+                by_scene_cls={k: dict(v) for k, v in by_scene_cls.items()},
+                by_scene={k: dict(v) for k, v in by_scene.items()},
+            )
 
     def __len__(self):
         """Return the total number of text descriptions in the dataset."""
@@ -280,6 +302,31 @@ class ScannetDataset(BaseDataset):
             return [int(samples)]
         return [int(x) for x in np.atleast_1d(samples)]
 
+    def _sample_distractor(self, sample_info):
+        if self._pair_index is None:
+            return None
+
+        scene_id = sample_info["scene_id"]
+        object_id = sample_info["object_id"]
+        object_name = sample_info.get("object_name", "")
+
+        # Prefer a same-class distractor in the same scene; fallback to any other object.
+        cls_objs = self._pair_index.by_scene_cls.get((scene_id, object_name), {})
+        candidates = [oid for oid in cls_objs if oid != object_id]
+        if candidates:
+            neg_oid = candidates[int(self._rng.integers(len(candidates)))]
+            neg_indices = cls_objs[neg_oid]
+        else:
+            scene_objs = self._pair_index.by_scene.get(scene_id, {})
+            candidates = [oid for oid in scene_objs if oid != object_id]
+            if not candidates:
+                return None
+            neg_oid = candidates[int(self._rng.integers(len(candidates)))]
+            neg_indices = scene_objs[neg_oid]
+
+        neg_idx = neg_indices[int(self._rng.integers(len(neg_indices)))]
+        return self.all_samples[neg_idx]
+
     def __getitem__(self, index):
         # Get processed views from parent class __getitem__
         if isinstance(index, tuple):
@@ -302,6 +349,16 @@ class ScannetDataset(BaseDataset):
         target_instance_id = target_id + 1
         self._current_target_id = target_instance_id
 
+        neg_sample = None
+        neg_target_id = -1
+        neg_instance_id = None
+        if self.mode == "train" and self.use_distractor_pair:
+            neg_sample = self._sample_distractor(sample_info)
+            if neg_sample is not None:
+                neg_target_id = int(neg_sample["object_id"])
+                neg_instance_id = neg_target_id + 1
+        self._current_neg_id = neg_instance_id
+
         try:
             if "frame_num" in locals():
                 views = super().__getitem__((scene_idx, ar_idx, frame_num))
@@ -309,6 +366,7 @@ class ScannetDataset(BaseDataset):
                 views = super().__getitem__((scene_idx, ar_idx))
         finally:
             self._current_target_id = None
+            self._current_neg_id = None
 
         tokenized_text = self.tokenizer(
             description,
@@ -330,6 +388,20 @@ class ScannetDataset(BaseDataset):
             "ann_id": ann_id,
         }
 
+        if self.mode == "train" and self.use_distractor_pair:
+            neg_desc = neg_sample["description"] if neg_sample is not None else ""
+            neg_tokenized = self.tokenizer(
+                neg_desc,
+                padding="max_length",
+                truncation=True,
+                max_length=self.text_max_len,
+                return_tensors="pt",
+            )
+            text_info["neg_input_ids"] = neg_tokenized["input_ids"].squeeze(0)
+            text_info["neg_attention_mask"] = neg_tokenized["attention_mask"].squeeze(0)
+            text_info["neg_target_id"] = neg_target_id
+            text_info["has_neg_pair"] = neg_sample is not None
+
         if self.dataset_source in ["nr3d", "sr3d"]:
             text_info["meta_data"] = sample_info["meta_data"]
             text_info["view_dependent"] = sample_info["view_dependent"]
@@ -338,6 +410,13 @@ class ScannetDataset(BaseDataset):
             instance_map = view["instance_map"]
             referring_mask = (instance_map == target_instance_id).long()
             view["referring_mask"] = referring_mask
+            if self.mode == "train" and self.use_distractor_pair:
+                if neg_instance_id is not None:
+                    view["neg_referring_mask"] = (
+                        instance_map == neg_instance_id
+                    ).long()
+                else:
+                    view["neg_referring_mask"] = torch.zeros_like(referring_mask)
 
         return views, text_info
 
@@ -366,6 +445,7 @@ class ScannetDataset(BaseDataset):
 
         idxs = None
         target_instance_id = getattr(self, "_current_target_id", None)
+        neg_instance_id = getattr(self, "_current_neg_id", None)
 
         if self.mode != "train":
             if self.val_scene_pixels is not None and target_instance_id is not None:
@@ -395,21 +475,71 @@ class ScannetDataset(BaseDataset):
                         if target_instance_id in frame_instances.get(idx, set())
                     ]
                     if pos_candidates:
-                        neg_candidates = [
-                            idx
-                            for idx in all_candidate_indices
-                            if idx not in pos_candidates
-                        ]
-                        num_neg = int(round(self.frame_num * self.neg_frame_ratio))
-                        num_pos = self.frame_num - num_neg
-                        pos_samples = self._random_choice_with_replacement(
-                            rng, pos_candidates, num_pos
+                        neg_obj_candidates = (
+                            [
+                                idx
+                                for idx in all_candidate_indices
+                                if neg_instance_id in frame_instances.get(idx, set())
+                            ]
+                            if neg_instance_id is not None
+                            else []
                         )
-                        neg_pool = neg_candidates if neg_candidates else pos_candidates
-                        neg_samples = self._random_choice_with_replacement(
-                            rng, neg_pool, num_neg
-                        )
-                        idxs = pos_samples + neg_samples
+                        if neg_obj_candidates:
+                            pos_set = set(pos_candidates)
+                            neg_obj_set = set(neg_obj_candidates)
+                            both_candidates = sorted(pos_set & neg_obj_set)
+                            pos_only = sorted(pos_set - neg_obj_set)
+                            neg_only = sorted(neg_obj_set - pos_set)
+                            neither = sorted(
+                                all_candidate_indices - pos_set - neg_obj_set
+                            )
+                            all_sorted = sorted(all_candidate_indices)
+
+                            half = self.frame_num // 2
+                            n_both = (
+                                min(len(both_candidates), max(1, self.frame_num // 4))
+                                if both_candidates
+                                else 0
+                            )
+                            n_pos_only = max(0, half - n_both)
+                            n_neg_only = max(0, half - n_both)
+                            n_neither = (
+                                self.frame_num - n_both - n_pos_only - n_neg_only
+                            )
+
+                            idxs = (
+                                self._random_choice_with_replacement(
+                                    rng, both_candidates, n_both
+                                )
+                                + self._random_choice_with_replacement(
+                                    rng, pos_only or pos_candidates, n_pos_only
+                                )
+                                + self._random_choice_with_replacement(
+                                    rng, neg_only or neg_obj_candidates, n_neg_only
+                                )
+                                + self._random_choice_with_replacement(
+                                    rng, neither or all_sorted, n_neither
+                                )
+                            )
+                        else:
+                            neg_candidates = [
+                                idx
+                                for idx in all_candidate_indices
+                                if idx not in pos_candidates
+                            ]
+                            num_neg = int(round(self.frame_num * self.neg_frame_ratio))
+                            num_pos = self.frame_num - num_neg
+                            pos_samples = self._random_choice_with_replacement(
+                                rng, pos_candidates, num_pos
+                            )
+                            neg_pool = (
+                                neg_candidates if neg_candidates else pos_candidates
+                            )
+                            neg_samples = self._random_choice_with_replacement(
+                                rng, neg_pool, num_neg
+                            )
+                            idxs = pos_samples + neg_samples
+
                         permutation = rng.permutation(len(idxs))
                         idxs = [idxs[i] for i in permutation]
                         if len(idxs) > self.frame_num:

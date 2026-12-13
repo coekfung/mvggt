@@ -199,6 +199,8 @@ class MVGGT(nn.Module):
         freeze_visual_modules=False,
         use_masked_attn=True,
         eval_last_mask_only=False,
+        use_voxel_contrastive=False,
+        contrastive_proj_dim=256,
     ):
         super().__init__()
 
@@ -325,6 +327,7 @@ class MVGGT(nn.Module):
         # --------------------------------
         self.use_referring_segmentation = use_referring_segmentation
         self.eval_last_mask_only = eval_last_mask_only
+        self.use_voxel_contrastive = use_voxel_contrastive
         if self.use_referring_segmentation:
             self.text_encoder = RobertaModel.from_pretrained(
                 text_model_name, add_pooling_layer=False
@@ -382,6 +385,18 @@ class MVGGT(nn.Module):
                 nn.init.zeros_(zero_conv.weight)
                 nn.init.zeros_(zero_conv.bias)
                 self.controlnet_injectors.append(zero_conv)
+
+            if self.use_voxel_contrastive:
+                self.contrastive_vis_proj = nn.Sequential(
+                    nn.Linear(dec_embed_dim, contrastive_proj_dim),
+                    nn.GELU(),
+                    nn.Linear(contrastive_proj_dim, contrastive_proj_dim),
+                )
+                self.contrastive_text_proj = nn.Sequential(
+                    nn.Linear(dec_embed_dim, contrastive_proj_dim),
+                    nn.GELU(),
+                    nn.Linear(contrastive_proj_dim, contrastive_proj_dim),
+                )
 
             # This is typically used during training when starting from a pretrained Pi3 model.
             # For inference or demos, if we load a full trained checkpoint later, this step can be skipped.
@@ -500,7 +515,16 @@ class MVGGT(nn.Module):
             del checkpoint
             torch.cuda.empty_cache()
 
-    def decode(self, hidden, N, H, W, text_embeds=None, attention_mask=None):
+    def decode(
+        self,
+        hidden,
+        N,
+        H,
+        W,
+        text_embeds=None,
+        attention_mask=None,
+        return_multimodal_hidden=False,
+    ):
         BN, hw, _ = hidden.shape
         B = BN // N
 
@@ -533,8 +557,32 @@ class MVGGT(nn.Module):
             )
             pos = torch.cat([pos_special, pos], dim=1)
 
-        multimodal_hidden = hidden.clone() if self.use_referring_segmentation else None
+        num_text_branches = (
+            text_embeds.shape[0] // B
+            if (self.use_referring_segmentation and text_embeds is not None)
+            else 1
+        )
+        B_mm = B * num_text_branches
+        if self.use_referring_segmentation:
+            if num_text_branches == 1:
+                multimodal_hidden = hidden.clone()
+                pos_mm = pos
+            else:
+                multimodal_hidden = (
+                    hidden.reshape(B, N, hw, -1)
+                    .repeat(num_text_branches, 1, 1, 1)
+                    .reshape(B_mm * N, hw, -1)
+                )
+                pos_mm = (
+                    pos.reshape(B, N, hw, -1)
+                    .repeat(num_text_branches, 1, 1, 1)
+                    .reshape(B_mm * N, hw, -1)
+                )
+        else:
+            multimodal_hidden = None
+            pos_mm = None
 
+        last_mm_hidden = None
         final_output = []
         for i in range(len(self.decoder)):
             blk = self.decoder[i]
@@ -542,89 +590,87 @@ class MVGGT(nn.Module):
             if i % 2 == 0:
                 pos = pos.reshape(B * N, hw, -1)
                 hidden = hidden.reshape(B * N, hw, -1)
-                if self.use_referring_segmentation:
-                    multimodal_hidden = multimodal_hidden.reshape(B * N, hw, -1)
-                    text_embeds_ = (
-                        text_embeds.unsqueeze(1)
-                        .repeat(1, N, 1, 1)
-                        .reshape(B * N, text_embeds.shape[1], -1)
-                    )
-                    attention_mask_ = (
-                        attention_mask.unsqueeze(1)
-                        .repeat(1, N, 1)
-                        .reshape(B * N, attention_mask.shape[1])
-                        .unsqueeze(-1)
-                        .float()
-                    )
             else:
                 pos = pos.reshape(B, N * hw, -1)
                 hidden = hidden.reshape(B, N * hw, -1)
-                if self.use_referring_segmentation:
-                    multimodal_hidden = multimodal_hidden.reshape(B, N * hw, -1)
-                    text_embeds_ = text_embeds
-                    attention_mask_ = attention_mask.unsqueeze(-1).float()
 
             if i >= self.num_dec_blk_not_to_checkpoint and self.training:
                 hidden = checkpoint(blk, hidden, xpos=pos, use_reentrant=False)
             else:
                 hidden = blk(hidden, xpos=pos)
 
-            if self.use_referring_segmentation:
-                if i in self.layer_indices_map:
-                    local_idx = self.layer_indices_map[i]
-                    multimodal_blk = self.multimodal_decoder[local_idx]
-                    if i >= self.num_dec_blk_not_to_checkpoint and self.training:
-                        multimodal_hidden = checkpoint(
-                            multimodal_blk,
-                            multimodal_hidden,
-                            xpos=pos,
-                            use_reentrant=False,
-                        )
-                    else:
-                        multimodal_hidden = multimodal_blk(multimodal_hidden, xpos=pos)
-                    multimodal_hidden_ = multimodal_hidden
-
-                    fusion_module = self.fusion_modules[local_idx]
-                    x_residual = fusion_module(
-                        multimodal_hidden, text_embeds_, attention_mask_
+            if self.use_referring_segmentation and i in self.layer_indices_map:
+                if i % 2 == 0:
+                    pos_mm = pos_mm.reshape(B_mm * N, hw, -1)
+                    multimodal_hidden = multimodal_hidden.reshape(B_mm * N, hw, -1)
+                    text_embeds_ = (
+                        text_embeds.unsqueeze(1)
+                        .repeat(1, N, 1, 1)
+                        .reshape(B_mm * N, text_embeds.shape[1], -1)
                     )
-
-                    multimodal_hidden = multimodal_hidden + (
-                        self.res_gate(x_residual) * x_residual
+                    attention_mask_ = (
+                        attention_mask.unsqueeze(1)
+                        .repeat(1, N, 1)
+                        .reshape(B_mm * N, attention_mask.shape[1])
+                        .unsqueeze(-1)
+                        .float()
                     )
+                else:
+                    pos_mm = pos_mm.reshape(B_mm, N * hw, -1)
+                    multimodal_hidden = multimodal_hidden.reshape(B_mm, N * hw, -1)
+                    text_embeds_ = text_embeds
+                    attention_mask_ = attention_mask.unsqueeze(-1).float()
 
-                    # Mask Prediction
-                    is_last_fusion = local_idx == len(self.multimodal_decoder) - 1
-                    if self.training or not self.eval_last_mask_only or is_last_fusion:
-                        multimodal_hidden_reshaped = multimodal_hidden.reshape(
-                            B * N, hw, -1
-                        )
-                        mask_pred = self.predict_mask(multimodal_hidden_reshaped, H, W)
-                        mask_pred = mask_pred.reshape(B, N, H, W)
-                        layer_mask_preds.append(mask_pred)
+                local_idx = self.layer_indices_map[i]
+                multimodal_blk = self.multimodal_decoder[local_idx]
+                if i >= self.num_dec_blk_not_to_checkpoint and self.training:
+                    multimodal_hidden = checkpoint(
+                        multimodal_blk,
+                        multimodal_hidden,
+                        xpos=pos_mm,
+                        use_reentrant=False,
+                    )
+                else:
+                    multimodal_hidden = multimodal_blk(multimodal_hidden, xpos=pos_mm)
 
-                    injection_idx = local_idx
-                    if injection_idx < len(self.controlnet_injectors):
-                        control_signal = self.controlnet_injectors[injection_idx](
-                            hidden
-                        )
-                        multimodal_hidden = multimodal_hidden + control_signal
+                fusion_module = self.fusion_modules[local_idx]
+                x_residual = fusion_module(
+                    multimodal_hidden, text_embeds_, attention_mask_
+                )
+
+                multimodal_hidden = multimodal_hidden + (
+                    self.res_gate(x_residual) * x_residual
+                )
+
+                # Mask Prediction
+                is_last_fusion = local_idx == len(self.multimodal_decoder) - 1
+                if self.training or not self.eval_last_mask_only or is_last_fusion:
+                    multimodal_hidden_reshaped = multimodal_hidden.reshape(
+                        B_mm * N, hw, -1
+                    )
+                    mask_pred = self.predict_mask(multimodal_hidden_reshaped, H, W)
+                    mask_pred = mask_pred.reshape(B_mm, N, H, W)
+                    layer_mask_preds.append(mask_pred)
+                    if is_last_fusion and return_multimodal_hidden:
+                        last_mm_hidden = multimodal_hidden_reshaped
+
+                injection_idx = local_idx
+                if injection_idx < len(self.controlnet_injectors):
+                    control_signal = self.controlnet_injectors[injection_idx](hidden)
+                    if num_text_branches > 1:
+                        control_signal = control_signal.repeat(num_text_branches, 1, 1)
+                    multimodal_hidden = multimodal_hidden + control_signal
 
             if i + 1 in [len(self.decoder) - 1, len(self.decoder)]:
                 final_output.append(hidden.reshape(B * N, hw, -1))
 
+        cat_final = torch.cat([final_output[0], final_output[1]], dim=-1)
+        pos_out = pos.reshape(B * N, hw, -1)
+        if return_multimodal_hidden:
+            return cat_final, pos_out, layer_mask_preds, last_mm_hidden
         if self.use_referring_segmentation:
-            return (
-                torch.cat([final_output[0], final_output[1]], dim=-1),
-                pos.reshape(B * N, hw, -1),
-                layer_mask_preds,
-            )
-        else:
-            return (
-                torch.cat([final_output[0], final_output[1]], dim=-1),
-                pos.reshape(B * N, hw, -1),
-                None,
-            )
+            return cat_final, pos_out, layer_mask_preds
+        return cat_final, pos_out, None
 
     def predict_mask(self, hidden, H, W):
         patch_h, patch_w = H // 14, W // 14
@@ -636,7 +682,14 @@ class MVGGT(nn.Module):
         mask = F.interpolate(mask, size=(H, W), mode="bilinear", align_corners=False)
         return mask
 
-    def forward(self, imgs, input_ids=None, attention_mask=None):
+    def forward(
+        self,
+        imgs,
+        input_ids=None,
+        attention_mask=None,
+        neg_input_ids=None,
+        neg_attention_mask=None,
+    ):
         imgs = (imgs - self.image_mean) / self.image_std
 
         B, N, _, H, W = imgs.shape
@@ -649,23 +702,49 @@ class MVGGT(nn.Module):
         if isinstance(hidden, dict):
             hidden = hidden["x_norm_patchtokens"]
 
+        has_neg = (
+            self.training
+            and self.use_referring_segmentation
+            and neg_input_ids is not None
+        )
+        need_contrastive = (
+            self.training
+            and self.use_referring_segmentation
+            and self.use_voxel_contrastive
+        )
+
         text_embeds_proj, attention_mask_proj = None, None
         if self.use_referring_segmentation:
+            if has_neg:
+                all_input_ids = torch.cat([input_ids, neg_input_ids], dim=0)
+                all_attention_mask = torch.cat(
+                    [attention_mask, neg_attention_mask], dim=0
+                )
+            else:
+                all_input_ids = input_ids
+                all_attention_mask = attention_mask
+
             text_outputs = self.text_encoder(
-                input_ids=input_ids, attention_mask=attention_mask
+                input_ids=all_input_ids, attention_mask=all_attention_mask
             )
             text_embeds = text_outputs.last_hidden_state
             text_embeds_proj = self.text_proj(text_embeds)
-            attention_mask_proj = attention_mask
+            attention_mask_proj = all_attention_mask
 
-        hidden, pos, layer_mask_preds = self.decode(
+        decode_out = self.decode(
             hidden,
             N,
             H,
             W,
             text_embeds=text_embeds_proj,
             attention_mask=attention_mask_proj,
+            return_multimodal_hidden=need_contrastive,
         )
+        if need_contrastive:
+            hidden, pos, layer_mask_preds, last_mm_hidden = decode_out
+        else:
+            hidden, pos, layer_mask_preds = decode_out
+            last_mm_hidden = None
 
         point_hidden = self.point_decoder(hidden, xpos=pos)
         if self.train_conf:
@@ -686,9 +765,36 @@ class MVGGT(nn.Module):
         output = {}
 
         if self.use_referring_segmentation:
-            if len(layer_mask_preds) > 1:
-                output["layer_referring_mask_preds"] = layer_mask_preds[:-1]
-            output["referring_mask_pred"] = layer_mask_preds[-1]
+            if has_neg:
+                pos_preds = [p[:B] for p in layer_mask_preds]
+                neg_preds = [p[B:] for p in layer_mask_preds]
+                if len(pos_preds) > 1:
+                    output["layer_referring_mask_preds"] = pos_preds[:-1]
+                    output["neg_layer_referring_mask_preds"] = neg_preds[:-1]
+                output["referring_mask_pred"] = pos_preds[-1]
+                output["neg_referring_mask_pred"] = neg_preds[-1]
+            else:
+                if len(layer_mask_preds) > 1:
+                    output["layer_referring_mask_preds"] = layer_mask_preds[:-1]
+                output["referring_mask_pred"] = layer_mask_preds[-1]
+
+            if need_contrastive and last_mm_hidden is not None:
+                B_mm = 2 * B if has_neg else B
+                patch_feats = last_mm_hidden[:, self.patch_start_idx :].reshape(
+                    B_mm, N, patch_h, patch_w, self.dec_embed_dim
+                )
+                vis_proj = self.contrastive_vis_proj(patch_feats)
+                mask_f = attention_mask_proj.unsqueeze(-1).to(text_embeds_proj.dtype)
+                text_pooled = (text_embeds_proj * mask_f).sum(dim=1) / mask_f.sum(
+                    dim=1
+                ).clamp_min(1.0)
+                text_proj = self.contrastive_text_proj(text_pooled)
+
+                output["contrastive_vis_feat"] = vis_proj[:B]
+                output["contrastive_text_feat"] = text_proj[:B]
+                if has_neg:
+                    output["neg_contrastive_vis_feat"] = vis_proj[B:]
+                    output["neg_contrastive_text_feat"] = text_proj[B:]
 
         with torch.amp.autocast(device_type="cuda", enabled=False):
             # local points

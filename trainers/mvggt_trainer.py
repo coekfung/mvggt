@@ -12,7 +12,7 @@ class MVGGTTrainer(BaseTrainer):
         super().__init__(cfg)
 
         self.train_loss = hydra.utils.instantiate(cfg.loss.train_loss)
-        self.test_loss = hydra.utils.instantiate(cfg.loss.train_loss)
+        self.test_loss = hydra.utils.instantiate(cfg.loss.test_loss)
 
     def build_optimizer(self, cfg_optimizer, model):
         def param_group_fn(model_):
@@ -147,9 +147,19 @@ class MVGGTTrainer(BaseTrainer):
         imgs = torch.stack([view["img"] for view in batched_views], dim=1)
         input_ids = batched_text["input_ids"]
         attention_mask = batched_text["attention_mask"]
+        neg_input_ids = batched_text.get("neg_input_ids") if mode == "train" else None
+        neg_attention_mask = (
+            batched_text.get("neg_attention_mask") if mode == "train" else None
+        )
 
         # Forward pass through the model
-        pred = self.model(imgs, input_ids=input_ids, attention_mask=attention_mask)
+        pred = self.model(
+            imgs,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            neg_input_ids=neg_input_ids,
+            neg_attention_mask=neg_attention_mask,
+        )
 
         return [pred, batch]
 
@@ -160,8 +170,9 @@ class MVGGTTrainer(BaseTrainer):
         batched_views, batched_text = batch
 
         if mode == "train":
-            loss, details = self.train_loss(output, batched_views)
-            # loss, details = self.train_loss(output, batched_views, current_epoch=current_epoch, total_epochs=total_epochs)
+            loss, details = self.train_loss(
+                output, batched_views, batched_text=batched_text
+            )
         else:
             loss, details = self.test_loss(output, batched_views)
 

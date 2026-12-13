@@ -578,6 +578,145 @@ class ReferringMaskLoss(nn.Module):
         return total_loss, details
 
 
+class VoxelObjectContrastiveLoss(nn.Module):
+    """3D voxel-deduplicated object-text InfoNCE loss within each scene."""
+
+    def __init__(self, voxel_size=0.1, temperature=0.07, patch_size=14):
+        super().__init__()
+        self.voxel_size = voxel_size
+        self.temperature = temperature
+        self.patch_size = patch_size
+
+    @torch.no_grad()
+    def downsample_geometry(self, pts3d, valid_masks, instance_maps, patch_h, patch_w):
+        B, N, H, W = instance_maps.shape
+        ps = self.patch_size
+        assert H == patch_h * ps and W == patch_w * ps, (
+            f"Expected ({patch_h * ps}, {patch_w * ps}), got ({H}, {W})"
+        )
+
+        inst_blocks = (
+            instance_maps.reshape(B, N, patch_h, ps, patch_w, ps)
+            .permute(0, 1, 2, 4, 3, 5)
+            .reshape(B, N, patch_h, patch_w, ps * ps)
+        )
+        valid_blocks = (
+            valid_masks.reshape(B, N, patch_h, ps, patch_w, ps)
+            .permute(0, 1, 2, 4, 3, 5)
+            .reshape(B, N, patch_h, patch_w, ps * ps)
+        )
+        pts_blocks = (
+            pts3d.float()
+            .reshape(B, N, patch_h, ps, patch_w, ps, 3)
+            .permute(0, 1, 2, 4, 3, 5, 6)
+            .reshape(B, N, patch_h, patch_w, ps * ps, 3)
+        )
+
+        center = (ps // 2) * ps + (ps // 2)
+        inst_patch = inst_blocks[..., center]
+        same_inst_valid = (inst_blocks == inst_patch.unsqueeze(-1)) & valid_blocks
+        counts = same_inst_valid.sum(dim=-1)
+        pts_patch = (pts_blocks * same_inst_valid.unsqueeze(-1)).sum(
+            dim=-2
+        ) / counts.clamp_min(1).unsqueeze(-1)
+        valid_patch = (counts > 0) & (inst_patch > 0)
+        return pts_patch, valid_patch, inst_patch
+
+    def forward(
+        self,
+        vis_feat,
+        text_feat,
+        pts_patch,
+        valid_patch,
+        inst_patch,
+        target_inst_ids,
+        sample_mask=None,
+    ):
+        vis_feat = vis_feat.float()
+        text_feat = text_feat.float()
+        B = vis_feat.shape[0]
+        D = vis_feat.shape[-1]
+        device = vis_feat.device
+
+        losses = []
+        accs = []
+        num_objs_list = []
+
+        for b in range(B):
+            if sample_mask is not None and not bool(sample_mask[b].item()):
+                continue
+            t_id = int(target_inst_ids[b].item())
+            if t_id <= 0:
+                continue
+
+            mask_b = valid_patch[b]
+            if not mask_b.any():
+                continue
+
+            f_valid = vis_feat[b][mask_b]  # (K, D)
+            p_valid = pts_patch[b][mask_b]  # (K, 3)
+            i_valid = inst_patch[b][mask_b]  # (K,)
+
+            # 1. Deduplicate multi-view observations falling into the same 3D voxel
+            v_coord = torch.floor(p_valid / self.voxel_size).long()
+            keys = torch.cat([i_valid.unsqueeze(-1), v_coord], dim=-1)  # (K, 4)
+            uniq_keys, inv_idx = torch.unique(keys, dim=0, return_inverse=True)
+            num_voxels = uniq_keys.shape[0]
+
+            voxel_feats = torch.zeros(num_voxels, D, device=device, dtype=f_valid.dtype)
+            voxel_feats.index_add_(0, inv_idx, f_valid)
+            voxel_counts = (
+                torch.bincount(inv_idx, minlength=num_voxels)
+                .clamp_min(1)
+                .to(f_valid.dtype)
+            )
+            voxel_feats = voxel_feats / voxel_counts.unsqueeze(-1)
+
+            # 2. Aggregate unique 3D voxel features per object instance
+            uniq_insts, inst_inv = torch.unique(uniq_keys[:, 0], return_inverse=True)
+            num_objs = uniq_insts.shape[0]
+            if num_objs < 2:
+                continue
+
+            pos_matches = (uniq_insts == t_id).nonzero(as_tuple=False)
+            if pos_matches.numel() == 0:
+                continue
+            pos_idx = pos_matches[0, 0]
+
+            obj_feats = torch.zeros(num_objs, D, device=device, dtype=f_valid.dtype)
+            obj_feats.index_add_(0, inst_inv, voxel_feats)
+            obj_counts = (
+                torch.bincount(inst_inv, minlength=num_objs)
+                .clamp_min(1)
+                .to(f_valid.dtype)
+            )
+            obj_feats = obj_feats / obj_counts.unsqueeze(-1)
+
+            # 3. Object-axis InfoNCE within the same text-conditioned feature field
+            obj_feats = F.normalize(obj_feats, dim=-1)
+            t_vec = F.normalize(text_feat[b], dim=-1)
+            logits = torch.matmul(obj_feats, t_vec) / self.temperature
+            losses.append(F.cross_entropy(logits.unsqueeze(0), pos_idx.unsqueeze(0)))
+            accs.append((logits.argmax() == pos_idx).float())
+            num_objs_list.append(float(num_objs))
+
+        if not losses:
+            zero = 0.0 * (vis_feat.sum() + text_feat.sum())
+            return zero, {
+                "acc": torch.tensor(0.0, device=device),
+                "num_objs": torch.tensor(0.0, device=device),
+            }
+
+        loss = torch.stack(losses).mean()
+        stats = {
+            "acc": torch.stack(accs).mean().detach(),
+            "num_objs": torch.tensor(
+                sum(num_objs_list) / len(num_objs_list), device=device
+            ),
+        }
+        return loss, stats
+
+
 class MVGGTLoss(nn.Module):
     def __init__(
         self,
@@ -585,16 +724,27 @@ class MVGGTLoss(nn.Module):
         use_referring_segmentation=False,
         referring_loss_weight_dict=None,
         referring_layer_weight=0.5,
+        neg_seg_weight=1.0,
+        contrastive_loss_weight=0.0,
+        contrastive_voxel_size=0.1,
+        contrastive_temp=0.07,
     ):
         super().__init__()
         self.point_loss = PointLoss(train_conf=train_conf)
         self.camera_loss = CameraLoss()
         self.use_referring_segmentation = use_referring_segmentation
+        self.neg_seg_weight = neg_seg_weight
+        self.contrastive_loss_weight = contrastive_loss_weight
         if self.use_referring_segmentation:
             self.referring_mask_loss = ReferringMaskLoss(
                 weight_dict=referring_loss_weight_dict,
                 layer_weight=referring_layer_weight,
             )
+            if self.contrastive_loss_weight > 0:
+                self.voxel_contrastive_loss = VoxelObjectContrastiveLoss(
+                    voxel_size=contrastive_voxel_size,
+                    temperature=contrastive_temp,
+                )
 
     def prepare_gt(self, gt):
         gt_pts = torch.stack([view["pts3d"] for view in gt], dim=1)
@@ -677,7 +827,14 @@ class MVGGTLoss(nn.Module):
 
         return pred
 
-    def forward(self, pred, gt_raw, current_epoch=None, total_epochs=None):
+    def forward(
+        self,
+        pred,
+        gt_raw,
+        current_epoch=None,
+        total_epochs=None,
+        batched_text=None,
+    ):
         gt = self.prepare_gt(gt_raw)
         pred = self.normalize_pred(pred, gt)
 
@@ -704,5 +861,109 @@ class MVGGTLoss(nn.Module):
             )
             final_loss += referring_loss
             details.update(referring_loss_details)
+
+            # Paired distractor swapped-text segmentation loss
+            if (
+                self.neg_seg_weight > 0
+                and "neg_referring_mask_pred" in pred
+                and gt_raw[0].get("neg_referring_mask") is not None
+            ):
+                neg_gt_masks = torch.stack(
+                    [view["neg_referring_mask"] for view in gt_raw], dim=1
+                )
+                has_pair = (
+                    batched_text.get("has_neg_pair")
+                    if batched_text is not None
+                    else None
+                )
+                if has_pair is None or has_pair.all():
+                    neg_pred = {"referring_mask_pred": pred["neg_referring_mask_pred"]}
+                    if "neg_layer_referring_mask_preds" in pred:
+                        neg_pred["layer_referring_mask_preds"] = pred[
+                            "neg_layer_referring_mask_preds"
+                        ]
+                    neg_gt = {"referring_masks": neg_gt_masks}
+                    valid_neg = True
+                elif has_pair.any():
+                    neg_pred = {
+                        "referring_mask_pred": pred["neg_referring_mask_pred"][has_pair]
+                    }
+                    if "neg_layer_referring_mask_preds" in pred:
+                        neg_pred["layer_referring_mask_preds"] = [
+                            p[has_pair] for p in pred["neg_layer_referring_mask_preds"]
+                        ]
+                    neg_gt = {"referring_masks": neg_gt_masks[has_pair]}
+                    valid_neg = True
+                else:
+                    valid_neg = False
+
+                if valid_neg:
+                    neg_loss, neg_details = self.referring_mask_loss(
+                        neg_pred,
+                        neg_gt,
+                        current_epoch=current_epoch,
+                        total_epochs=total_epochs,
+                    )
+                    final_loss += self.neg_seg_weight * neg_loss
+                    details["neg_refer_loss_mask"] = neg_details["refer_loss_mask"]
+                    details["neg_refer_loss_dice"] = neg_details["refer_loss_dice"]
+                    details["neg_refer_iou_score"] = neg_details["refer_iou_score"]
+
+            # 3D voxel-deduplicated object-text contrastive loss
+            if (
+                self.contrastive_loss_weight > 0
+                and "contrastive_vis_feat" in pred
+                and batched_text is not None
+                and gt_raw[0].get("instance_map") is not None
+            ):
+                pts3d_world = torch.stack([view["pts3d"] for view in gt_raw], dim=1)
+                instance_maps = torch.stack(
+                    [view["instance_map"] for view in gt_raw], dim=1
+                )
+                patch_h, patch_w = pred["contrastive_vis_feat"].shape[2:4]
+                pts_patch, valid_patch, inst_patch = (
+                    self.voxel_contrastive_loss.downsample_geometry(
+                        pts3d_world,
+                        gt["valid_masks"],
+                        instance_maps,
+                        patch_h,
+                        patch_w,
+                    )
+                )
+
+                pos_target_inst_ids = batched_text["target_id"] + 1
+                pos_c_loss, pos_c_stats = self.voxel_contrastive_loss(
+                    pred["contrastive_vis_feat"],
+                    pred["contrastive_text_feat"],
+                    pts_patch,
+                    valid_patch,
+                    inst_patch,
+                    pos_target_inst_ids,
+                )
+
+                if (
+                    "neg_contrastive_vis_feat" in pred
+                    and "neg_target_id" in batched_text
+                ):
+                    neg_target_inst_ids = batched_text["neg_target_id"] + 1
+                    neg_c_loss, neg_c_stats = self.voxel_contrastive_loss(
+                        pred["neg_contrastive_vis_feat"],
+                        pred["neg_contrastive_text_feat"],
+                        pts_patch,
+                        valid_patch,
+                        inst_patch,
+                        neg_target_inst_ids,
+                        sample_mask=batched_text.get("has_neg_pair"),
+                    )
+                    c_loss = 0.5 * (pos_c_loss + neg_c_loss)
+                    c_acc = 0.5 * (pos_c_stats["acc"] + neg_c_stats["acc"])
+                else:
+                    c_loss = pos_c_loss
+                    c_acc = pos_c_stats["acc"]
+
+                final_loss += self.contrastive_loss_weight * c_loss
+                details["voxel_contrastive_loss"] = c_loss.detach()
+                details["voxel_contrastive_acc"] = c_acc
+                details["voxel_contrastive_num_objs"] = pos_c_stats["num_objs"]
 
         return final_loss, details
